@@ -1,0 +1,851 @@
+<?xml version="1.0"?>
+<!--
+  CAC 2026 rover, simulation stand-in.
+
+  SENSOR BUDGET, THE RULE THAT SHAPES THIS FILE
+  =============================================
+  Camera bandwidth is scored: 0 cameras = 120 pts, 1 camera = 60 pts,
+  2 cameras = 0 pts, and 30 points off per camera beyond two.
+
+  So this model carries exactly ONE camera, the RealSense. A second camera is
+  not a free upgrade, it costs 60 points, which is most of a 100-point
+  autonomy tier. Before you add one, be sure it buys more than it costs.
+
+  The 3D LiDAR is NOT a camera and costs nothing under that rule. It does run
+  into another one: "the walls shall not be used for the purposes of mapping"
+  and the team must PROVE to the inspection judges that the autonomy sensors
+  do not use them. A 360 deg LiDAR in a 9 x 5 m bin sees the walls on every
+  scan. Settle with the judges before the event how that is handled (range
+  cap, cropping to the floor band, ...); see rtabmap.launch.py.
+
+  Also encoded here:
+    * No GPS or GNSS. Not present, not allowed.
+    * IMU with NO magnetometer. Compasses are banned outright and the team must
+      show the judges the compass contribution is off or subtracted. Simplest
+      defensible answer is a magnetometer-free IMU, so there is nothing to
+      subtract.
+    * No ultrasonic proximity sensors. Banned at inspection.
+    * No touch or bump sensors. Explicitly disallowed for obstacle sensing.
+
+  Envelope check: rulebook allows 1.5 x 0.75 x 1.0 m stowed, 80 kg max.
+  Frame 1.10 x 0.60 x 0.50 m. Stowed with the arm upright and the bucket
+  hanging lip-down (lift -1.57, bucket world pitch +1.0) it is about
+  1.31 m long and 0.94 m tall, inside. It is
+  0.86 m WIDE across the wheels, which is OVER 0.75, and no orientation of the
+  envelope fixes that (the 1.0 side is then the height). Narrow the track or
+  the wheels before the real build; the sim keeps 0.74 m because the traction
+  measurements were taken at it.
+-->
+<robot name="cac_rover" xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <!-- Extrusion box frame; see the base section. Set these from the CAD. -->
+  <xacro:property name="frame_l" value="1.10"/>
+  <xacro:property name="frame_w" value="0.60"/>
+  <xacro:property name="frame_h" value="0.50"/>
+  <xacro:property name="body_mass" value="34.0"/>  <!-- frame, panels, battery, compute -->
+
+  <xacro:property name="wheel_r" value="0.16"/>
+  <xacro:property name="wheel_w" value="0.12"/>
+  <xacro:property name="wheel_mass" value="2.5"/>
+  <!-- Wheel-ground friction, rolling direction and sideways. Skid-steer
+       turns by scrubbing the wheels sideways, and with wheelbase ~ track that
+       scrub is at its worst, so lateral grip must be well below longitudinal
+       or turn-in-place locks up entirely (measured: 0.9/0.9 gave zero yaw). -->
+  <!-- ISOTROPIC, and that is a correction to the 2026-09-19 "traction fix".
+       Measured 2026-10-03 at 51.67 kg with the arm stowed, three repeats each:
+       isotropic 0.9 turns in place at 48-57% of command with the RIGHT SIGN,
+       straight 97%, creep 98-99%. The anisotropic scheme it replaces turned the
+       rover BACKWARDS. See the note on the friction block in the wheel macro. -->
+  <xacro:property name="wheel_mu" value="0.9"/>
+
+  <!-- Wheel track and wheelbase -->
+  <xacro:property name="track" value="${frame_w + wheel_w + 0.02}"/>
+  <xacro:property name="wheelbase" value="0.72"/>
+
+  <!-- Camera pitch, radians, positive is nose down.
+       0.35 rad is about 20 degrees. This is the single most important number
+       in the file: too flat and craters stay hidden until you are on top of
+       them, too steep and you lose the far-field texture that visual odometry
+       needs. Sweep it in sim before you machine a bracket. -->
+  <xacro:property name="cam_pitch" value="0.35"/>
+
+  <material name="chassis_grey"><color rgba="0.30 0.32 0.35 1"/></material>
+  <material name="wheel_black"><color rgba="0.12 0.12 0.12 1"/></material>
+  <material name="sensor_yellow"><color rgba="0.95 0.75 0.10 1"/></material>
+  <material name="extrusion"><color rgba="0.15 0.15 0.16 1"/></material>
+  <material name="panel"><color rgba="0.55 0.57 0.60 0.6"/></material>
+  <material name="liner"><color rgba="0.85 0.85 0.80 1"/></material>
+  <material name="battery_blue"><color rgba="0.15 0.30 0.70 1"/></material>
+  <material name="pcb_green"><color rgba="0.10 0.50 0.20 1"/></material>
+  <material name="estop_red"><color rgba="0.90 0.05 0.05 1"/></material>
+
+  <!-- ================= base: extrusion box frame =================
+
+       The chassis is a 20x20 extrusion box (the team CAD), split along ONE
+       DIAGONAL when seen from the side: top-front corner to bottom-rear corner.
+
+             front (+x)                     rear
+               +==============================+  <- top rail
+               |\    sand hopper (upper)      |
+               | \_                           |
+               |   \__   sloped floor         |  <- rear gate, hinged at the top
+               |      \__                     |
+               |  electronics (lower) \__     |
+               +=========================\====+  <- bottom plate
+                                          bottom-rear corner
+
+       The bucket tips its load over the top front, onto the high end of the
+       slope; the load runs down it to the rear gate, and opening the gate drops
+       it behind the rover at about 0.10 m. That is CARRY-then-place, which the
+       rulebook asks for ("bulldozing ... is not allowed, even a small lift is
+       enough"). The lower triangle is the electronics bay: battery and compute
+       sit low and forward, under the slope, which is where the mass wants to be.
+
+       base_link stays at axle height (wheel_r above the ground) so the wheel,
+       drive and odometry numbers measured against the old box body still apply.
+       All shell collisions live on base_link itself; the floor is a SINGLE
+       tilted plate, so the bay below it is empty to physics. -->
+  <xacro:property name="frame_z0" value="-0.06"/>  <!-- bottom of frame: 0.10 m ground clearance -->
+  <xacro:property name="frame_top" value="${frame_z0 + frame_h}"/>
+  <xacro:property name="rail" value="0.02"/>       <!-- extrusion profile -->
+  <xacro:property name="panel_t" value="0.006"/>   <!-- sheet: side panels, floor -->
+  <xacro:property name="rim" value="0.08"/>        <!-- hopper walls stand this far above the top rail -->
+  <!-- slope of the hopper floor, rad; atan(0.50/1.10) = 24.4 deg -->
+  <xacro:property name="floor_ang" value="${atan2(frame_h, frame_l)}"/>
+  <xacro:property name="floor_len" value="${sqrt(frame_l*frame_l + frame_h*frame_h)}"/>
+  <!-- 24 deg is SHALLOWER than the repose angle of dry sand (~30-35 deg), so
+       on the real robot sand will NOT run down bare sheet on its own. The liner
+       has to be slick (UHMW, polished) and/or the gate has to be helped (shake
+       the chassis, a vibration motor). In sim this plate carries mu 0.2,
+       standing in for the liner; see the <gazebo reference="base_link"> below. -->
+  <xacro:property name="floor_mu" value="0.2"/>
+
+  <link name="base_footprint"/>
+
+  <joint name="base_joint" type="fixed">
+    <parent link="base_footprint"/>
+    <child link="base_link"/>
+    <origin xyz="0 0 ${wheel_r}" rpy="0 0 0"/>
+  </joint>
+
+  <xacro:macro name="rail_v" params="x y z sx sy sz pitch:=0">
+    <visual>
+      <origin xyz="${x} ${y} ${z}" rpy="0 ${pitch} 0"/>
+      <geometry><box size="${sx} ${sy} ${sz}"/></geometry>
+      <material name="extrusion"/>
+    </visual>
+  </xacro:macro>
+  <xacro:macro name="shell" params="x y z sx sy sz pitch:=0 mat:=panel">
+    <collision>
+      <origin xyz="${x} ${y} ${z}" rpy="0 ${pitch} 0"/>
+      <geometry><box size="${sx} ${sy} ${sz}"/></geometry>
+    </collision>
+    <visual>
+      <origin xyz="${x} ${y} ${z}" rpy="0 ${pitch} 0"/>
+      <geometry><box size="${sx} ${sy} ${sz}"/></geometry>
+      <material name="${mat}"/>
+    </visual>
+  </xacro:macro>
+
+  <link name="base_link">
+    <!-- Frame, panels, battery and compute. CoM low and CENTRED: the arm and
+         bucket already hang 5.5 kg up to 1.6 m ahead, and skid-steer pivots
+         toward the more heavily loaded axle (measured 2026-10-16: about +0.30 m,
+         near the front axle, with this CoM at +0.08). So the battery goes at the
+         BACK of the bay's deep end, not the front; do the same on the build. -->
+    <inertial>
+      <mass value="${body_mass}"/>
+      <origin xyz="0.0 0 0.04"/>
+      <inertia
+        ixx="${body_mass*(frame_w*frame_w + frame_h*frame_h)/12.0}" ixy="0" ixz="0"
+        iyy="${body_mass*(frame_l*frame_l + frame_h*frame_h)/12.0}" iyz="0"
+        izz="${body_mass*(frame_l*frame_l + frame_w*frame_w)/12.0}"/>
+    </inertial>
+
+    <!-- extrusion: 4 long rails, 4 cross rails, 4 posts, 2 side diagonals -->
+    <xacro:rail_v x="0" y="${ (frame_w - rail)/2}" z="${frame_z0 + rail/2}"   sx="${frame_l}" sy="${rail}" sz="${rail}"/>
+    <xacro:rail_v x="0" y="${-(frame_w - rail)/2}" z="${frame_z0 + rail/2}"   sx="${frame_l}" sy="${rail}" sz="${rail}"/>
+    <xacro:rail_v x="0" y="${ (frame_w - rail)/2}" z="${frame_top - rail/2}"  sx="${frame_l}" sy="${rail}" sz="${rail}"/>
+    <xacro:rail_v x="0" y="${-(frame_w - rail)/2}" z="${frame_top - rail/2}"  sx="${frame_l}" sy="${rail}" sz="${rail}"/>
+    <xacro:rail_v x="${ (frame_l - rail)/2}" y="0" z="${frame_z0 + rail/2}"  sx="${rail}" sy="${frame_w}" sz="${rail}"/>
+    <xacro:rail_v x="${-(frame_l - rail)/2}" y="0" z="${frame_z0 + rail/2}"  sx="${rail}" sy="${frame_w}" sz="${rail}"/>
+    <xacro:rail_v x="${ (frame_l - rail)/2}" y="0" z="${frame_top - rail/2}" sx="${rail}" sy="${frame_w}" sz="${rail}"/>
+    <xacro:rail_v x="${-(frame_l - rail)/2}" y="0" z="${frame_top - rail/2}" sx="${rail}" sy="${frame_w}" sz="${rail}"/>
+    <xacro:rail_v x="${ (frame_l - rail)/2}" y="${ (frame_w - rail)/2}" z="${frame_z0 + frame_h/2}" sx="${rail}" sy="${rail}" sz="${frame_h}"/>
+    <xacro:rail_v x="${ (frame_l - rail)/2}" y="${-(frame_w - rail)/2}" z="${frame_z0 + frame_h/2}" sx="${rail}" sy="${rail}" sz="${frame_h}"/>
+    <xacro:rail_v x="${-(frame_l - rail)/2}" y="${ (frame_w - rail)/2}" z="${frame_z0 + frame_h/2}" sx="${rail}" sy="${rail}" sz="${frame_h}"/>
+    <xacro:rail_v x="${-(frame_l - rail)/2}" y="${-(frame_w - rail)/2}" z="${frame_z0 + frame_h/2}" sx="${rail}" sy="${rail}" sz="${frame_h}"/>
+    <xacro:rail_v x="0" y="${ (frame_w - rail)/2}" z="${frame_z0 + frame_h/2}" sx="${floor_len}" sy="${rail}" sz="${rail}" pitch="${-floor_ang}"/>
+    <xacro:rail_v x="0" y="${-(frame_w - rail)/2}" z="${frame_z0 + frame_h/2}" sx="${floor_len}" sy="${rail}" sz="${rail}" pitch="${-floor_ang}"/>
+
+    <!-- Hopper floor = electronics-bay roof: one plate on the diagonal. Pitch
+         -floor_ang lifts its +x end; its centre is dropped half a thickness
+         along the plate normal (-sin a, cos a) so the TOP face is the diagonal. -->
+    <xacro:shell x="${(panel_t/2)*sin(floor_ang)}" y="0"
+                 z="${frame_z0 + frame_h/2 - (panel_t/2)*cos(floor_ang)}"
+                 sx="${floor_len}" sy="${frame_w - 2*panel_t}" sz="${panel_t}"
+                 pitch="${-floor_ang}" mat="liner"/>
+    <!-- bottom plate, closes the bay; also what touches a boulder it high-centres on -->
+    <xacro:shell x="0" y="0" z="${frame_z0 + panel_t/2}"
+                 sx="${frame_l}" sy="${frame_w}" sz="${panel_t}"/>
+    <!-- side panels and front panel, full height plus the hopper rim -->
+    <xacro:shell x="0" y="${ (frame_w - panel_t)/2}" z="${frame_z0 + (frame_h + rim)/2}"
+                 sx="${frame_l}" sy="${panel_t}" sz="${frame_h + rim}"/>
+    <xacro:shell x="0" y="${-(frame_w - panel_t)/2}" z="${frame_z0 + (frame_h + rim)/2}"
+                 sx="${frame_l}" sy="${panel_t}" sz="${frame_h + rim}"/>
+    <xacro:shell x="${(frame_l - panel_t)/2}" y="0" z="${frame_z0 + (frame_h + rim)/2}"
+                 sx="${panel_t}" sy="${frame_w}" sz="${frame_h + rim}"/>
+
+    <!-- electronics bay contents, visual only (their mass is in body_mass) -->
+    <visual>
+      <origin xyz="0.08 0 ${frame_z0 + panel_t + 0.06}"/>
+      <geometry><box size="0.30 0.40 0.12"/></geometry>
+      <material name="battery_blue"/>
+    </visual>
+    <visual>
+      <origin xyz="0.35 0 ${frame_z0 + panel_t + 0.03}"/>
+      <geometry><box size="0.16 0.22 0.06"/></geometry>
+      <material name="pcb_green"/>
+    </visual>
+    <!-- E-stop, rear top corner: unobstructed, reachable without reaching over
+         anything (rulebook E-STOP 2, min 40 mm). The COTS energy logger sits
+         beside it: "mounted at the highest practical location". -->
+    <visual>
+      <origin xyz="${-frame_l/2 + 0.06} ${-frame_w/2 - 0.03} ${frame_top - 0.03}" rpy="1.5708 0 0"/>
+      <geometry><cylinder radius="0.025" length="0.03"/></geometry>
+      <material name="estop_red"/>
+    </visual>
+    <visual>
+      <origin xyz="${-frame_l/2 + 0.14} ${-frame_w/2 - 0.015} ${frame_top - 0.03}"/>
+      <geometry><box size="0.08 0.01 0.05"/></geometry>
+      <material name="sensor_yellow"/>
+    </visual>
+  </link>
+
+  <!-- Every base_link collision above, including the bottom plate. The low mu
+       is for the hopper liner; nothing else on the shell should be in
+       sliding contact with anything in normal operation. -->
+  <gazebo reference="base_link">
+    <mu1>${floor_mu}</mu1>
+    <mu2>${floor_mu}</mu2>
+  </gazebo>
+
+  <!-- ================= wheels ================= -->
+  <xacro:macro name="wheel" params="name x y">
+    <link name="${name}_link">
+      <inertial>
+        <mass value="${wheel_mass}"/>
+        <inertia
+          ixx="${wheel_mass*(3*wheel_r*wheel_r + wheel_w*wheel_w)/12.0}" ixy="0" ixz="0"
+          iyy="${wheel_mass*(3*wheel_r*wheel_r + wheel_w*wheel_w)/12.0}" iyz="0"
+          izz="${wheel_mass*wheel_r*wheel_r/2.0}"/>
+      </inertial>
+      <!-- Deliberately unnamed. sdformat attaches the <gazebo reference>
+           mu1/mu2 below only to a link's default-named collision; with a
+           custom name the friction was silently dropped and the wheels ran on
+           Gazebo's default, spinning in place while the chassis stood still. -->
+      <collision>
+        <origin rpy="1.5708 0 0"/>
+        <geometry><cylinder radius="${wheel_r}" length="${wheel_w}"/></geometry>
+      </collision>
+      <visual name="${name}_visual">
+        <origin rpy="1.5708 0 0"/>
+        <geometry><cylinder radius="${wheel_r}" length="${wheel_w}"/></geometry>
+        <material name="wheel_black"/>
+      </visual>
+    </link>
+
+    <joint name="${name}_joint" type="continuous">
+      <parent link="base_link"/>
+      <child link="${name}_link"/>
+      <!-- base_link already sits wheel_r above base_footprint, so the wheel
+           centres belong at its own height. Offsetting down by wheel_r again
+           buries each wheel to its axle and the solver ejects the rover. -->
+      <origin xyz="${x} ${y} 0"/>
+      <axis xyz="0 1 0"/>
+    </joint>
+
+    <!-- Isotropic tyre friction. NO fdir1, and removing it is the fix.
+
+         WHAT WAS WRONG. This carried <fdir1>0 0 1</fdir1> with mu1 0.15 and
+         mu2 0.9, and a comment claiming fdir1 is read in the COLLISION frame,
+         whose z is the axle because the collision has rpy 1.5708 0 0. That
+         claim is false: Gazebo reads fdir1 in the LINK frame, where 0 0 1
+         points straight UP. A friction direction normal to the contact patch is
+         degenerate, so the anisotropy was applied along an arbitrary in-plane
+         axis, and the result was that TURN-IN-PLACE ROTATED THE WRONG WAY.
+
+         MEASURED, arm stowed, ground truth, 51.67 kg, commanded +-0.9 rad/s for
+         6 s (expect +-309 deg):
+
+           fdir1 0 0 1, mu 0.15/0.9   turn -16%   INVERTED
+           fdir1 0 0 1, mu 0.25/0.9   turn -20%   INVERTED
+           fdir1 0 0 1, mu 0.35/0.9   turn -19%   INVERTED
+           fdir1 0 0 1, mu 0.50/0.9   turn -24%   INVERTED
+           fdir1 0 0 1, mu 0.70/0.9   turn -28%   INVERTED
+           fdir1 0 1 0, mu 0.15/0.9   turn  +1%   right sign, no turn, creep 27%
+           isotropic 0.9, no fdir1    turn +48..57%, straight 97%, creep 98-99%
+
+         The inversion is present at EVERY mu_lat and gets worse as mu_lat rises,
+         which is what rules out the non-monotonic friction regime recorded on
+         2026-09-19 and points at the direction instead of the magnitude. Writing
+         fdir1 correctly as the axle in the link frame fixes the sign but then
+         starves the lateral scrub that skid-steer turns BY, so creep collapses
+         and the rover barely rotates. Isotropic wins on every metric.
+
+         This also revises the 2026-09-19 claim that isotropic 0.9 "locked
+         turn-in-place completely, 0.0 deg yaw". That was at 44.0 kg with no arm;
+         at 51.67 kg it turns at about half the commanded rate. Re-measure before
+         trusting either number after a mass change.
+
+         Turn-in-place still translates the chassis 0.31-0.53 m per attempt, so
+         it is not a safe primitive at close quarters. -->
+    <gazebo reference="${name}_link">
+      <mu1>${wheel_mu}</mu1>
+      <mu2>${wheel_mu}</mu2>
+    </gazebo>
+  </xacro:macro>
+
+  <xacro:wheel name="front_left"  x="${ wheelbase/2}" y="${ track/2}"/>
+  <xacro:wheel name="front_right" x="${ wheelbase/2}" y="${-track/2}"/>
+  <xacro:wheel name="rear_left"   x="${-wheelbase/2}" y="${ track/2}"/>
+  <xacro:wheel name="rear_right"  x="${-wheelbase/2}" y="${-track/2}"/>
+
+  <!-- ================= 2-DOF over-the-top loader =================
+
+       Two joints, both pitch: the LIFT ARM pivots on the frame's front posts,
+       low (as in the team CAD), and the BUCKET pivots at the arm tip. The rover
+       digs by DRIVING the bucket into the pile with the arm level, curls the
+       bucket, then swings the arm up past vertical and tips the load backwards,
+       mouth down, onto the high front end of the hopper floor.
+
+       ANGLES. Both joints pitch about +y, so positive tips +x DOWN, and the
+       bucket's pitch in the world is simply lift + bucket. Lift 0 is the arm
+       horizontal forward, which with this low pivot is also the dig pose
+       (bucket floor just under grade). About -1.85 is past vertical over the
+       top; with the bucket at world pitch about -2.2 the mouth faces down and
+       back and the whole bucket is ABOVE the arm tip, so pouring never puts
+       the lip into the hopper floor.
+
+       WHY CAPTURE CAN BE PHYSICAL. A blade sliding ALONG rigid ground meets a
+       resting grain at some height h above its base and can only push it. This
+       bucket does not touch the ground: arm and bucket carry collide_bitmask
+       0x02, the terrain 0x01 and the sand cubes 0x03, so the bucket passes
+       THROUGH the terrain and still collides with sand. Its floor runs a few mm
+       below grade, slides UNDER the bottom layer and lifts it on the curl. A
+       real bucket gets the same thing by cutting into soil; rigid heightmap
+       terrain cannot be cut, so the mask stands in. -->
+  <xacro:property name="lift_x"    value="${frame_l/2}"/>        <!-- pivot on the front posts -->
+  <xacro:property name="lift_z"    value="${frame_z0 + 0.12}"/>  <!-- 0.22 m above ground -->
+  <xacro:property name="arm_len"   value="0.72"/>
+  <xacro:property name="arm_y"     value="${frame_w/2 + 0.03}"/> <!-- twin arms, outside the side panels -->
+  <xacro:property name="arm_mass"  value="3.0"/>
+  <xacro:property name="bkt_l"     value="0.38"/>   <!-- floor length, back wall to lip -->
+  <xacro:property name="bkt_h"     value="0.22"/>   <!-- pivot (top of back wall) to floor top -->
+  <xacro:property name="bkt_w"     value="0.56"/>
+  <xacro:property name="bkt_t"     value="0.012"/>
+  <xacro:property name="bucket_mass" value="2.5"/>
+
+  <material name="arm_orange"><color rgba="0.85 0.45 0.10 1"/></material>
+  <material name="bucket_steel"><color rgba="0.45 0.47 0.50 1"/></material>
+
+  <joint name="loader_lift_joint" type="revolute">
+    <parent link="base_link"/>
+    <child link="lift_arm_link"/>
+    <origin xyz="${lift_x} 0 ${lift_z}"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.10" upper="0.50" effort="600" velocity="1.5"/>
+    <dynamics damping="4.0" friction="1.0"/>
+  </joint>
+  <link name="lift_arm_link">
+    <inertial>
+      <origin xyz="${arm_len/2} 0 0"/>
+      <mass value="${arm_mass}"/>
+      <inertia ixx="0.33" ixy="0" ixz="0" iyy="0.14" iyz="0" izz="0.45"/>
+    </inertial>
+    <collision>
+      <origin xyz="${arm_len/2} ${arm_y} 0"/>
+      <geometry><box size="${arm_len} 0.04 0.05"/></geometry>
+    </collision>
+    <visual>
+      <origin xyz="${arm_len/2} ${arm_y} 0"/>
+      <geometry><box size="${arm_len} 0.04 0.05"/></geometry>
+      <material name="arm_orange"/>
+    </visual>
+    <collision>
+      <origin xyz="${arm_len/2} ${-arm_y} 0"/>
+      <geometry><box size="${arm_len} 0.04 0.05"/></geometry>
+    </collision>
+    <visual>
+      <origin xyz="${arm_len/2} ${-arm_y} 0"/>
+      <geometry><box size="${arm_len} 0.04 0.05"/></geometry>
+      <material name="arm_orange"/>
+    </visual>
+    <!-- pivot bushings on the front posts -->
+    <visual>
+      <origin xyz="0 ${arm_y} 0" rpy="1.5708 0 0"/>
+      <geometry><cylinder radius="0.035" length="0.05"/></geometry>
+      <material name="extrusion"/>
+    </visual>
+    <visual>
+      <origin xyz="0 ${-arm_y} 0" rpy="1.5708 0 0"/>
+      <geometry><cylinder radius="0.035" length="0.05"/></geometry>
+      <material name="extrusion"/>
+    </visual>
+    <!-- cross tube at the tip, which is also the bucket axle -->
+    <visual>
+      <origin xyz="${arm_len} 0 0" rpy="1.5708 0 0"/>
+      <geometry><cylinder radius="0.02" length="${2*arm_y}"/></geometry>
+      <material name="arm_orange"/>
+    </visual>
+  </link>
+
+  <joint name="loader_bucket_joint" type="revolute">
+    <parent link="lift_arm_link"/>
+    <child link="bucket_link"/>
+    <origin xyz="${arm_len} 0 0"/>
+    <axis xyz="0 1 0"/>
+    <!-- -1.2 curls it hard back at the dig; +1.6 is reached on the way up,
+         where the arm is near -1.85 and the bucket still holds carry pitch. -->
+    <limit lower="-1.20" upper="2.00" effort="300" velocity="2.0"/>
+    <dynamics damping="1.5" friction="0.5"/>
+  </joint>
+  <!-- Pivot at the top of the back wall; the scoop hangs below it and opens at
+       +x (the lip, toothed on the real part) and +z. Collisions deliberately
+       unnamed so the <gazebo> block below reaches all of them. -->
+  <link name="bucket_link">
+    <inertial>
+      <origin xyz="${bkt_l/2} 0 ${-bkt_h*0.7}"/>
+      <mass value="${bucket_mass}"/>
+      <inertia ixx="0.08" ixy="0" ixz="0" iyy="0.04" iyz="0" izz="0.09"/>
+    </inertial>
+    <!-- floor: its TOP is at z = -bkt_h -->
+    <collision>
+      <origin xyz="${bkt_l/2} 0 ${-bkt_h - bkt_t/2}"/>
+      <geometry><box size="${bkt_l} ${bkt_w} ${bkt_t}"/></geometry>
+    </collision>
+    <visual>
+      <origin xyz="${bkt_l/2} 0 ${-bkt_h - bkt_t/2}"/>
+      <geometry><box size="${bkt_l} ${bkt_w} ${bkt_t}"/></geometry>
+      <material name="bucket_steel"/>
+    </visual>
+    <!-- back wall -->
+    <collision>
+      <origin xyz="${-bkt_t/2} 0 ${-bkt_h/2}"/>
+      <geometry><box size="${bkt_t} ${bkt_w} ${bkt_h + bkt_t}"/></geometry>
+    </collision>
+    <visual>
+      <origin xyz="${-bkt_t/2} 0 ${-bkt_h/2}"/>
+      <geometry><box size="${bkt_t} ${bkt_w} ${bkt_h + bkt_t}"/></geometry>
+      <material name="bucket_steel"/>
+    </visual>
+    <!-- side walls -->
+    <collision>
+      <origin xyz="${bkt_l/2} ${(bkt_w - bkt_t)/2} ${-bkt_h/2}"/>
+      <geometry><box size="${bkt_l} ${bkt_t} ${bkt_h}"/></geometry>
+    </collision>
+    <visual>
+      <origin xyz="${bkt_l/2} ${(bkt_w - bkt_t)/2} ${-bkt_h/2}"/>
+      <geometry><box size="${bkt_l} ${bkt_t} ${bkt_h}"/></geometry>
+      <material name="bucket_steel"/>
+    </visual>
+    <collision>
+      <origin xyz="${bkt_l/2} ${-(bkt_w - bkt_t)/2} ${-bkt_h/2}"/>
+      <geometry><box size="${bkt_l} ${bkt_t} ${bkt_h}"/></geometry>
+    </collision>
+    <visual>
+      <origin xyz="${bkt_l/2} ${-(bkt_w - bkt_t)/2} ${-bkt_h/2}"/>
+      <geometry><box size="${bkt_l} ${bkt_t} ${bkt_h}"/></geometry>
+      <material name="bucket_steel"/>
+    </visual>
+  </link>
+
+  <!-- 0x02: collides with sand (0x03), NOT with terrain (0x01). See the header
+       of this section. Friction high so a load survives the swing. -->
+  <gazebo reference="lift_arm_link">
+    <collision><surface><contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
+  </gazebo>
+  <gazebo reference="bucket_link">
+    <mu1>0.9</mu1>
+    <mu2>0.9</mu2>
+    <collision><surface><contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
+  </gazebo>
+
+  <!-- ================= rear gate =================
+       The hopper's rear wall, hinged along its TOP edge. Closed (0) it hangs
+       straight down over the rear face; positive swings its bottom edge out
+       and up, and the load runs off the low end of the floor onto the ground
+       behind the rover. Default bitmask, so it holds sand like any solid. -->
+  <joint name="hopper_gate_joint" type="revolute">
+    <parent link="base_link"/>
+    <child link="gate_link"/>
+    <origin xyz="${-frame_l/2 - panel_t/2} 0 ${frame_top + rim}"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="0" upper="1.70" effort="80" velocity="1.5"/>
+    <dynamics damping="1.0" friction="0.2"/>
+  </joint>
+  <link name="gate_link">
+    <inertial>
+      <origin xyz="0 0 ${-(frame_h + rim)/2}"/>
+      <mass value="0.8"/>
+      <inertia ixx="0.05" ixy="0" ixz="0" iyy="0.03" iyz="0" izz="0.03"/>
+    </inertial>
+    <collision>
+      <origin xyz="0 0 ${-(frame_h + rim)/2}"/>
+      <geometry><box size="${panel_t} ${frame_w} ${frame_h + rim}"/></geometry>
+    </collision>
+    <visual>
+      <origin xyz="0 0 ${-(frame_h + rim)/2}"/>
+      <geometry><box size="${panel_t} ${frame_w} ${frame_h + rim}"/></geometry>
+      <material name="panel"/>
+    </visual>
+  </link>
+
+  <!-- ================= sensor mast =================
+       On a bracket off the FRONT-RIGHT corner, outside the arm plane. Nowhere
+       on the centreline works: the top is the hopper and the bucket's dump
+       path, the front face is swept by the bucket, and from the rear the frame
+       top hides the ground out to ~4 m ahead. Here the RealSense sees past the
+       arm. The 2D RPLidar sits on the mast top, tilted down (see lidar_link). -->
+  <xacro:property name="mast_x" value="${frame_l/2 + 0.03}"/>
+  <xacro:property name="mast_y" value="${-(frame_w/2 + 0.12)}"/>
+  <xacro:property name="mast_top" value="0.78"/>    <!-- base_link z; 0.94 m above ground -->
+
+  <link name="mast_link">
+    <inertial>
+      <origin xyz="0 0 ${(frame_z0 + mast_top)/2}"/>
+      <mass value="1.2"/>
+      <inertia ixx="0.07" ixy="0" ixz="0" iyy="0.07" iyz="0" izz="0.001"/>
+    </inertial>
+    <collision>
+      <origin xyz="0 0 ${(frame_z0 + mast_top)/2}"/>
+      <geometry><box size="0.03 0.03 ${mast_top - frame_z0}"/></geometry>
+    </collision>
+    <visual>
+      <origin xyz="0 0 ${(frame_z0 + mast_top)/2}"/>
+      <geometry><box size="0.03 0.03 ${mast_top - frame_z0}"/></geometry>
+      <material name="extrusion"/>
+    </visual>
+    <!-- bracket back to the front-right post -->
+    <visual>
+      <origin xyz="-0.03 ${(-frame_w/2 - mast_y)/2} ${frame_top - 0.04}"/>
+      <geometry><box size="0.06 ${-frame_w/2 - mast_y} 0.02"/></geometry>
+      <material name="extrusion"/>
+    </visual>
+  </link>
+
+  <joint name="mast_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="mast_link"/>
+    <origin xyz="${mast_x} ${mast_y} 0"/>
+  </joint>
+
+  <!-- Camera body. Optical frame is a separate child with the REP-103 to
+       optical rotation, because RTAB-Map and image_proc expect
+       z-forward / x-right optical axes, not the ROS body convention. -->
+  <link name="camera_link">
+    <inertial>
+      <mass value="0.15"/>
+      <inertia ixx="1e-4" ixy="0" ixz="0" iyy="1e-4" iyz="0" izz="1e-4"/>
+    </inertial>
+    <visual name="camera_visual">
+      <geometry><box size="0.03 0.13 0.03"/></geometry>
+      <material name="sensor_yellow"/>
+    </visual>
+  </link>
+
+  <joint name="camera_joint" type="fixed">
+    <parent link="mast_link"/>
+    <child link="camera_link"/>
+    <!-- 0.80 m above ground, just under the LiDAR -->
+    <origin xyz="0.03 0 ${mast_top - 0.14}" rpy="0 ${cam_pitch} 0"/>
+  </joint>
+
+  <link name="camera_optical_frame"/>
+  <joint name="camera_optical_joint" type="fixed">
+    <parent link="camera_link"/>
+    <child link="camera_optical_frame"/>
+    <origin xyz="0 0 0" rpy="-1.5708 0 -1.5708"/>
+  </joint>
+
+  <!-- 2D LiDAR, RPLidar A2 class (model not fixed yet), on the mast top above
+       the RealSense, PITCHED DOWN so the scan plane meets flat ground ~2.9 m
+       ahead: a terrain profiler (rocks are bumps, craters dips), not a level
+       ranger. Level at 0.30 m it passed over the rocks and saw little but the
+       rover itself (2026-10-17). Position drawn in
+       ~/Desktop/rplidar_position_closeup.png. -->
+  <xacro:property name="lidar_z" value="${0.90 - wheel_r}"/>   <!-- base_link z -->
+  <xacro:property name="lidar_tilt" value="${radians(17)}"/>
+  <link name="lidar_link">
+    <inertial>
+      <mass value="0.19"/>
+      <inertia ixx="1e-4" ixy="0" ixz="0" iyy="1e-4" iyz="0" izz="1e-4"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 -0.015"/>
+      <geometry><cylinder radius="0.038" length="0.04"/></geometry>
+      <material name="wheel_black"/>
+    </visual>
+  </link>
+
+  <joint name="lidar_joint" type="fixed">
+    <parent link="mast_link"/>
+    <child link="lidar_link"/>
+    <origin xyz="0.03 0 ${lidar_z}" rpy="0 ${lidar_tilt} 0"/>
+  </joint>
+
+  <!-- ================= IMU ================= -->
+  <link name="imu_link">
+    <inertial>
+      <mass value="0.02"/>
+      <inertia ixx="1e-6" ixy="0" ixz="0" iyy="1e-6" iyz="0" izz="1e-6"/>
+    </inertial>
+  </link>
+
+  <joint name="imu_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="imu_link"/>
+    <origin xyz="0 0 0.02"/>
+  </joint>
+
+  <!-- ================= Gazebo sensors and plugins ================= -->
+
+  <!--
+    Single RGB-D camera, parameterised roughly like a RealSense D455:
+    87 deg horizontal FOV, 848x480 depth. Clip starts at 0.4 m because the
+    D455 min range is around 0.4 to 0.6 m, and pretending it sees closer than
+    that will hide collisions you would really have.
+  -->
+  <gazebo reference="camera_link">
+    <sensor name="rgbd_camera" type="rgbd_camera">
+      <update_rate>15</update_rate>
+      <always_on>true</always_on>
+      <visualize>false</visualize>
+      <topic>rgbd</topic>
+      <gz_frame_id>camera_optical_frame</gz_frame_id>
+      <camera>
+        <horizontal_fov>1.518</horizontal_fov>
+        <image>
+          <width>848</width>
+          <height>480</height>
+          <format>R8G8B8</format>
+        </image>
+        <!--
+          Gazebo Fortress populated camera_info for an rgbd_camera from a
+          DEFAULT 320x240 / 60 deg camera, ignoring <image> and
+          <horizontal_fov>: it published fx=fy=277, cx=160, cy=120 while the
+          image itself was correctly 848x480. Stating the intrinsics
+          explicitly forces the correct K. Kept on Harmonic, where it still
+          yields the right K (verified fx=446.998 / cx=424 after the port);
+          whether Harmonic would default correctly without it is UNTESTED, so
+          do not remove this block to find out during a run that matters.
+              fx = fy = (848/2) / tan(1.518/2) = 447.0
+              cx = 424, cy = 240
+          If you change <horizontal_fov> or <image>, recompute these or
+          camera_info silently goes back to describing a different camera.
+        -->
+        <lens>
+          <intrinsics>
+            <fx>446.998</fx>
+            <fy>446.998</fy>
+            <cx>424.0</cx>
+            <cy>240.0</cy>
+            <s>0.0</s>
+          </intrinsics>
+        </lens>
+        <clip>
+          <near>0.4</near>
+          <far>12.0</far>
+        </clip>
+        <noise>
+          <type>gaussian</type>
+          <mean>0.0</mean>
+          <stddev>0.005</stddev>
+        </noise>
+        <depth_camera>
+          <clip>
+            <near>0.4</near>
+            <far>10.0</far>
+          </clip>
+        </depth_camera>
+      </camera>
+    </sensor>
+  </gazebo>
+
+  <!-- IMU. No magnetometer element, by design: see the header note. -->
+  <gazebo reference="imu_link">
+    <sensor name="imu_sensor" type="imu">
+      <update_rate>100</update_rate>
+      <always_on>true</always_on>
+      <topic>imu</topic>
+      <gz_frame_id>imu_link</gz_frame_id>
+      <imu>
+        <angular_velocity>
+          <x><noise type="gaussian"><mean>0</mean><stddev>0.0009</stddev></noise></x>
+          <y><noise type="gaussian"><mean>0</mean><stddev>0.0009</stddev></noise></y>
+          <z><noise type="gaussian"><mean>0</mean><stddev>0.0009</stddev></noise></z>
+        </angular_velocity>
+        <linear_acceleration>
+          <x><noise type="gaussian"><mean>0</mean><stddev>0.017</stddev></noise></x>
+          <y><noise type="gaussian"><mean>0</mean><stddev>0.017</stddev></noise></y>
+          <z><noise type="gaussian"><mean>0</mean><stddev>0.017</stddev></noise></z>
+        </linear_acceleration>
+      </imu>
+    </sensor>
+  </gazebo>
+
+  <!--
+    2D LiDAR, RPLidar A2 class: one plane, 360 deg, 800 samples (0.45 deg),
+    10 Hz, 0.15-12 m. Publishes gz.msgs.LaserScan on lidar (bridged as /scan)
+    and the same rays as a cloud on lidar/points (bridged as /lidar/points,
+    which is what RTAB-Map uses: the plane is tilted, so the hits are 3D).
+
+    From 0.90 m pitched 17 deg down, the front ~+-65 deg of the circle sweeps
+    the ground 2.9 m ahead and further out to the sides; the rear half points
+    up at the sky and the rover's own hopper and is cut by range/footprint.
+
+    The RealSense also runs a YOLO model on the robot as a BACKUP obstacle
+    detector. Not simulated here.
+  -->
+  <gazebo reference="lidar_link">
+    <sensor name="lidar" type="gpu_lidar">
+      <update_rate>10</update_rate>
+      <always_on>true</always_on>
+      <visualize>false</visualize>
+      <topic>lidar</topic>
+      <gz_frame_id>lidar_link</gz_frame_id>
+      <lidar>
+        <scan>
+          <horizontal>
+            <samples>800</samples>
+            <resolution>1</resolution>
+            <min_angle>-3.14159</min_angle>
+            <max_angle>3.14159</max_angle>
+          </horizontal>
+          <vertical>
+            <samples>1</samples>
+            <resolution>1</resolution>
+            <min_angle>0</min_angle>
+            <max_angle>0</max_angle>
+          </vertical>
+        </scan>
+        <range>
+          <min>0.15</min>
+          <max>12.0</max>
+          <resolution>0.01</resolution>
+        </range>
+        <noise>
+          <type>gaussian</type>
+          <mean>0.0</mean>
+          <stddev>0.01</stddev>
+        </noise>
+      </lidar>
+    </sensor>
+  </gazebo>
+
+  <!--
+    Skid-steer drive. Four driven wheels, two per side.
+
+    odom_publish_frequency feeds wheel odometry to RTAB-Map as a motion prior.
+    On dry tilled sand real wheel odometry will slip badly, which sim does not
+    reproduce well. Treat the sim odometry as optimistic and make sure your
+    stack degrades gracefully when it drifts.
+  -->
+  <gazebo>
+    <plugin filename="gz-sim-diff-drive-system"
+            name="gz::sim::systems::DiffDrive">
+      <left_joint>front_left_joint</left_joint>
+      <left_joint>rear_left_joint</left_joint>
+      <right_joint>front_right_joint</right_joint>
+      <right_joint>rear_right_joint</right_joint>
+      <wheel_separation>${track}</wheel_separation>
+      <wheel_radius>${wheel_r}</wheel_radius>
+      <max_linear_acceleration>1.0</max_linear_acceleration>
+      <topic>cmd_vel</topic>
+      <odom_topic>odom</odom_topic>
+      <frame_id>odom</frame_id>
+      <child_frame_id>base_footprint</child_frame_id>
+      <odom_publish_frequency>50</odom_publish_frequency>
+    </plugin>
+
+    <plugin filename="gz-sim-joint-state-publisher-system"
+            name="gz::sim::systems::JointStatePublisher">
+      <topic>joint_states</topic>
+    </plugin>
+    <!--
+      Loader joint position controllers, target angle in radians on each
+      topic. The lift carries arm + bucket + load on a 0.85 m lever, about
+      80 Nm with a full bucket, so its holding torque sets the gains; the
+      integral term removes the gravity droop a pure P always leaves. Big
+      moves are RAMPED by loader_mission.py, not stepped: a 2.5 rad step
+      saturates cmd_max and swings the whole rover.
+    -->
+    <plugin filename="gz-sim-joint-position-controller-system"
+            name="gz::sim::systems::JointPositionController">
+      <joint_name>loader_lift_joint</joint_name>
+      <topic>arm/lift_cmd</topic>
+      <!-- Rest STOWED: arm folded upright, bucket over the front of the frame
+           (loader_mission.TRAVEL_Q / CARRY_P). Resting at 0 left the arm level at
+           axle height with the bucket at the ground, so the first lift swept it
+           up through anything standing in front; 2026-10-16 that was a start-zone
+           marker plate, and the arm levered the rover 36 deg onto its nose. This
+           is also the stowed envelope the judges measure. -->
+      <initial_position>-1.45</initial_position>
+      <p_gain>700</p_gain>
+      <i_gain>250</i_gain>
+      <d_gain>120</d_gain>
+      <i_max>250</i_max>
+      <i_min>-250</i_min>
+      <cmd_max>450</cmd_max>
+      <cmd_min>-450</cmd_min>
+    </plugin>
+    <plugin filename="gz-sim-joint-position-controller-system"
+            name="gz::sim::systems::JointPositionController">
+      <joint_name>loader_bucket_joint</joint_name>
+      <topic>arm/bucket_cmd</topic>
+      <initial_position>0.9</initial_position>
+      <p_gain>350</p_gain>
+      <i_gain>150</i_gain>
+      <d_gain>40</d_gain>
+      <i_max>150</i_max>
+      <i_min>-150</i_min>
+      <cmd_max>200</cmd_max>
+      <cmd_min>-200</cmd_min>
+    </plugin>
+    <!-- Rear gate, 0 shut, ~1.4 open. Stiff enough to hold a full hopper
+         shut against the load leaning on it from the slope. -->
+    <plugin filename="gz-sim-joint-position-controller-system"
+            name="gz::sim::systems::JointPositionController">
+      <joint_name>hopper_gate_joint</joint_name>
+      <topic>hopper/gate_cmd</topic>
+      <p_gain>200</p_gain>
+      <i_gain>40</i_gain>
+      <d_gain>15</d_gain>
+      <i_max>40</i_max>
+      <i_min>-40</i_min>
+      <cmd_max>80</cmd_max>
+      <cmd_min>-80</cmd_min>
+    </plugin>
+    <!--
+      Ground truth pose, for EVALUATION ONLY. sim.launch.py already bridges
+      /model/cac_rover/pose to /ground_truth/pose, but without this plugin the
+      Gazebo topic never existed and the ROS topic never published, so every
+      measurement had to scrape `gz topic -e -t .../dynamic_pose/info`.
+      Never let the autonomy stack subscribe to this: it does not exist at
+      competition. Phase 5 evaluation needs it.
+    -->
+    <plugin filename="gz-sim-pose-publisher-system"
+            name="gz::sim::systems::PosePublisher">
+      <publish_link_pose>false</publish_link_pose>
+      <publish_collision_pose>false</publish_collision_pose>
+      <publish_visual_pose>false</publish_visual_pose>
+      <publish_sensor_pose>false</publish_sensor_pose>
+      <publish_model_pose>true</publish_model_pose>
+      <publish_nested_model_pose>true</publish_nested_model_pose>
+      <use_pose_vector_msg>true</use_pose_vector_msg>
+      <static_publisher>false</static_publisher>
+      <update_frequency>50</update_frequency>
+    </plugin>
+  </gazebo>
+
+</robot>

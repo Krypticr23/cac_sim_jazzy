@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+
+# colcon artefacts, in case a colcon command is ever run from inside the repo
+build/
+install/
+log/
+weights/

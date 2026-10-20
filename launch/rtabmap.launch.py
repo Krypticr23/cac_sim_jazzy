@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""
+RTAB-Map for the CAC arena.
+
+    ros2 launch cac_sim rtabmap.launch.py                      # LiDAR + RealSense, wheel+IMU odometry
+    ros2 launch cac_sim rtabmap.launch.py odom_source:=icp     # LiDAR ICP odometry
+    ros2 launch cac_sim rtabmap.launch.py odom_source:=visual  # RGB-D visual odometry
+    ros2 launch cac_sim rtabmap.launch.py lidar:=false         # camera-only, the old setup
+
+SENSORS
+-------
+RealSense D455-class RGB-D on the mast at 0.80 m, and a 2D RPLidar-class
+scanner on the mast top at 0.90 m PITCHED 17 deg DOWN, so its plane meets the
+ground ~2.9 m ahead (rover.urdf.xacro). The RealSense also feeds a YOLO
+obstacle detector (scripts/yolo_obstacles.py, run separately) as a backup.
+With lidar:=true (default):
+
+  * every map node carries the tilted scan as a 3D cloud (/lidar/points);
+  * links are registered VISUALLY (Reg/Strategy 0), NOT by ICP on the scan:
+    one line across sand is a poor thing to register, and the walls, the one
+    big structure, are off limits. (Level at 0.30 m, 2026-10-17, a scan was
+    161 self-hits inside 0.22 m and 8 beyond 1.2 m, and 2D ICP on it took
+    the SLAM pose to 0.30 m error in 47 s.);
+  * the occupancy grid is built from both (Grid/Sensor 2): the scan line
+    2.9 m+ ahead and out to the sides, depth for the near field. Ground and
+    obstacle are split by SURFACE NORMALS, not height. A height split
+    (NormalsSegmentation false, MaxGroundHeight 0.12) was tried 2026-10-18 and
+    one frame with the chassis ~4-5 deg nose-down turned the whole floor ahead
+    into 1766 obstacle points. Reprocessing the same run (rtabmap-reprocess
+    --Grid/...) scored, against truth, boulders found / false cells inside the
+    arena:  combined, height split 6/9, 448;  lidar only 4/9, 18;  RealSense
+    only, normals 8/9, 8;  combined, normals + 1.8 m footprint 8/9, 8.
+
+THE WALL RULE. "The walls shall not be used for the purposes of mapping
+autonomous navigation", and the team must prove it to the inspection judges.
+A 360 deg scanner in a 9 x 5 m bin sees the walls in every scan, and ICP will
+lock onto them, because on flat sand they are the best structure in view.
+lidar_range_max caps the range used for registration AND the grid. It is 0
+(off) by default, so the sim map is honest about what the sensor sees; agree
+the real value with the judges, and re-check localisation with it set,
+because once the walls are gone ICP has only the boulders and the column.
+
+WHICH ODOMETRY SOURCE
+---------------------
+Start with 'wheel'. RTAB-Map still does the visual loop closure and still
+builds the map, it just takes its motion prior from the EKF instead of from
+image features. This separates two failure modes that are miserable to debug
+together.
+
+Then switch to 'visual' and watch it break, because on dry tilled sand it
+probably will. That failure is the interesting part: it tells you how much
+your localisation depends on the boulders, the column and the four markers
+rather than on ground texture. On the real arena wheel odometry will also be
+worse than sim, because sand slip is not modelled well.
+
+The honest answer for competition is likely both, fused, with the markers
+anchoring absolute pose whenever they are in view.
+
+    ros2 run rqt_image_view rqt_image_view          # check the camera first
+    ros2 topic hz /odometry/filtered                # then check odom is alive
+    ros2 topic hz /odom_visual                      # ...or this one in visual mode
+"""
+
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+# Shared frame and topic wiring.
+COMMON = {
+    'frame_id': 'base_footprint',
+    'odom_frame_id': 'odom',
+    'subscribe_depth': True,
+    'subscribe_rgb': True,
+    'approx_sync': True,
+    # 0.02 was fine for RGB + depth, which share stamps. The LiDAR runs at
+    # 10 Hz against the camera's 15, so a matching cloud can be up to 50 ms
+    # away and at 0.02 most frames would find no partner.
+    'approx_sync_max_interval': 0.05,
+    'use_sim_time': True,
+    'qos_image': 2,
+    'qos_camera_info': 2,
+    'qos_imu': 2,
+}
+
+REMAPPINGS = [
+    ('rgb/image', '/rgbd/image'),
+    ('depth/image', '/rgbd/depth_image'),
+    ('rgb/camera_info', '/rgbd/camera_info'),
+    ('imu', '/imu'),
+]
+
+# RTAB-Map core parameters, tuned for a small sandy arena with sparse geometry.
+RTABMAP_PARAMS = {
+    # --- Registration -------------------------------------------------------
+    # Visual registration with lidar:=false; LIDAR_PARAMS switches it to ICP.
+    'Reg/Strategy': '0',
+    'Reg/Force3DoF': 'true',          # planar arena, lock roll/pitch/z
+    'Vis/MinInliers': '12',           # low: sand gives few stable features
+    'Vis/InlierDistance': '0.1',
+
+    # --- Loop closure -------------------------------------------------------
+    # The arena is 9x5 m and largely self-similar sand. Aggressive loop closure
+    # will happily match one patch of sand to another and wreck the graph.
+    # Keep the acceptance bar high.
+    'RGBD/LoopClosureReextractFeatures': 'true',
+    'RGBD/OptimizeFromGraphEnd': 'false',
+    'RGBD/ProximityBySpace': 'true',
+    'RGBD/AngularUpdate': '0.05',
+    'RGBD/LinearUpdate': '0.05',
+    'Rtabmap/LoopThr': '0.15',
+    'Mem/RehearsalSimilarity': '0.30',
+
+    # --- Occupancy grid -----------------------------------------------------
+    # Grid/FromDepth no longer exists in rtabmap 0.23 (it was silently
+    # ignored); Grid/Sensor replaced it: 0 scan, 1 depth, 2 both.
+    'Grid/Sensor': '1',
+    'Grid/3D': 'false',
+    'Grid/CellSize': '0.05',
+    'Grid/RangeMax': '6.0',
+    'Grid/NormalsSegmentation': 'true',
+    'Grid/MaxGroundAngle': '25',      # sand slopes and crater rims count as ground
+    'Grid/MaxObstacleHeight': '1.2',
+    'Grid/MinGroundHeight': '-0.35',  # see the crater note in the README
+    'Grid/RayTracing': 'true',
+
+    # --- Memory -------------------------------------------------------------
+    'Mem/IncrementalMemory': 'true',
+    'Mem/InitWMWithAllNodes': 'false',
+    'Rtabmap/DetectionRate': '2.0',
+}
+
+# Added on top of RTABMAP_PARAMS with lidar:=true. The Icp/* values are used
+# by odom_source:=icp only (point-to-point: one plane has no useful normals).
+LIDAR_PARAMS = {
+    'subscribe_scan_cloud': True,
+    'Reg/Strategy': '0',              # visual links; the scan is for the grid, see above
+    'Grid/Sensor': '2',               # scan + depth
+    # Self-hits: the grid drops anything inside the footprint box, which is
+    # centred on base_footprint. 1.8 m long so it covers the bucket folded up
+    # over the front in TRAVEL pose (0.65-0.85 m ahead, 0.85 m up): at 1.3 m it
+    # did not, and every node stamped the bucket into the map, a band of false
+    # obstacles along the whole path. Costs nothing ahead: the RealSense sees
+    # the ground from ~1 m out and the tilted scan from 2.9 m. The bucket in
+    # CARRY pose (~1.6 m out, low) is still outside it.
+    'Icp/RangeMin': '1.2',
+    'Grid/FootprintLength': '1.8',
+    'Grid/FootprintWidth': '0.9',
+    'Grid/FootprintHeight': '1.3',
+    'Mem/LaserScanVoxelSize': '0.05',
+    'Icp/VoxelSize': '0.05',
+    'Icp/PointToPlane': 'false',
+    'Icp/MaxCorrespondenceDistance': '0.3',
+    'Icp/Iterations': '30',
+    'Icp/Epsilon': '0.001',
+    'Icp/MaxTranslation': '1.0',
+    'Icp/CorrespondenceRatio': '0.2',
+    'Icp/Strategy': '1',              # libpointmatcher
+    'Icp/OutlierRatio': '0.7',
+}
+
+# icp_odometry, odom_source:=icp. Frame-to-map against a local scan map.
+ICP_ODOM_PARAMS = {
+    'Odom/Strategy': '0',
+    'Odom/ScanKeyFrameThr': '0.6',
+    'OdomF2M/ScanSubtractRadius': '0.1',
+    'OdomF2M/ScanMaxSize': '15000',
+    'Odom/ResetCountdown': '1',
+    'Reg/Force3DoF': 'true',
+}
+
+VIS_ODOM_PARAMS = {
+    'Odom/Strategy': '0',             # frame-to-map
+    'Odom/GuessMotion': 'true',
+    'Vis/MinInliers': '10',
+    'Vis/MaxFeatures': '1200',        # sand is feature poor, take what you can
+    'OdomF2M/MaxSize': '2000',
+    'Odom/ResetCountdown': '1',       # recover rather than sit dead
+    'Reg/Force3DoF': 'true',
+}
+
+
+def launch_setup(context):
+    odom_source = LaunchConfiguration('odom_source').perform(context)
+    if odom_source not in ('wheel', 'visual', 'icp'):
+        raise RuntimeError(f"odom_source must be wheel, visual or icp, not '{odom_source}'")
+    odom_linear_variance = float(LaunchConfiguration('odom_linear_variance').perform(context))
+    use_viz = LaunchConfiguration('viz').perform(context).lower() == 'true'
+    use_lidar = LaunchConfiguration('lidar').perform(context).lower() == 'true'
+    range_max = LaunchConfiguration('lidar_range_max').perform(context)
+    if odom_source == 'icp' and not use_lidar:
+        raise RuntimeError('odom_source:=icp needs lidar:=true')
+
+    # Points at whichever source is actually publishing: the EKF in wheel mode,
+    # rgbd_odometry / icp_odometry otherwise (the EKF is then not launched and
+    # /odometry/filtered has no publisher at all). Note this only takes effect
+    # if COMMON drops 'odom_frame_id' — while that is set, both rtabmap and
+    # rtabmap_viz read odometry from TF and ignore the topic.
+    odom_topic = {'wheel': '/odometry/filtered', 'visual': '/odom_visual',
+                  'icp': '/odom_icp'}[odom_source]
+
+    slam_params = {**COMMON, **RTABMAP_PARAMS}
+    remaps = list(REMAPPINGS)
+    if use_lidar:
+        slam_params.update(LIDAR_PARAMS)
+        slam_params['Icp/RangeMax'] = range_max
+        slam_params['Grid/RangeMax'] = range_max if float(range_max) > 0 else RTABMAP_PARAMS['Grid/RangeMax']
+        remaps.append(('scan_cloud', '/lidar/points'))
+    nodes = []
+
+    # ---- Wheel + IMU EKF, the default odometry source ----------------------
+    ekf = Node(
+        package='robot_localization',
+        executable='ekf_node',
+        name='ekf_odom',
+        output='screen',
+        parameters=[{
+            'use_sim_time': True,
+            'frequency': 50.0,
+            'two_d_mode': True,
+            'publish_tf': True,
+            'odom_frame': 'odom',
+            'base_link_frame': 'base_footprint',
+            'world_frame': 'odom',
+            'odom0': '/odom',
+            # vx, vy from the wheels. NOT vyaw: skid-steer wheels over-report
+            # yaw rate ~3.6x (measured 2026-08-30) and, fused next to the gyro,
+            # they won -- 2026-10-17 the EKF ended a 2-cycle mission 76 deg off
+            # heading and 2.1 m off position, which smeared the whole map.
+            # Heading comes from the gyro alone.
+            'odom0_config': [False, False, False,
+                             False, False, False,
+                             True, True, False,
+                             False, False, False,
+                             False, False, False],
+            'odom0_differential': False,
+            'imu0': '/imu',
+            # Yaw rate ONLY. NO absolute orientation: that would be a heading
+            # reference the rules do not let us have, and this IMU has no
+            # magnetometer anyway.
+            #
+            # ax is deliberately NOT fused (was True until 2026-08-30, and it
+            # was the reason this filter drifted worse than its own raw input).
+            # two_d_mode forces roll and pitch to zero, so
+            # imu0_remove_gravitational_acceleration subtracts a straight-down
+            # (0,0,g) and leaves the whole horizontal component of gravity
+            # behind whenever the rover is actually tilted. Measured on a
+            # 3.09 deg slope: stationary ax reads -0.522 m/s^2 against a
+            # predicted g*sin(3.09deg) = 0.529. The EKF double-integrated that
+            # into ~950 m of drift per minute of tilt. On sand the rover is
+            # tilted essentially all the time, so never turn this back on
+            # while two_d_mode is set.
+            'imu0_config': [False, False, False,
+                            False, False, False,
+                            False, False, False,
+                            False, False, True,
+                            False, False, False],
+            'imu0_differential': False,
+            'imu0_remove_gravitational_acceleration': True,
+        }],
+    )
+
+    # ---- RGB-D visual odometry, the alternative ----------------------------
+    rgbd_odometry = Node(
+        package='rtabmap_odom',
+        executable='rgbd_odometry',
+        name='rgbd_odometry',
+        output='screen',
+        parameters=[{**COMMON, **VIS_ODOM_PARAMS}],
+        # Default output is plain 'odom', which is already the Gazebo wheel
+        # encoder bridge topic. Leaving it there puts two publishers on one
+        # topic and the consumer sees them interleaved.
+        remappings=REMAPPINGS + [('odom', '/odom_visual')],
+    )
+
+    # ---- LiDAR ICP odometry ------------------------------------------------
+    # Same caveat as visual: on open sand with the walls cropped away, ICP has
+    # little to hold on to. Compare all three against /ground_truth/pose.
+    icp_odometry = Node(
+        package='rtabmap_odom',
+        executable='icp_odometry',
+        name='icp_odometry',
+        output='screen',
+        parameters=[{'frame_id': 'base_footprint', 'odom_frame_id': 'odom',
+                     'use_sim_time': True, 'qos_scan': 2, 'subscribe_scan': True,
+                     **{k: v for k, v in LIDAR_PARAMS.items() if k.startswith('Icp/')},
+                     'Icp/RangeMax': range_max,
+                     **ICP_ODOM_PARAMS}],
+        remappings=[('scan', '/scan'), ('odom', '/odom_icp')],
+    )
+    nodes.append({'wheel': ekf, 'visual': rgbd_odometry, 'icp': icp_odometry}[odom_source])
+
+    # ---- SLAM --------------------------------------------------------------
+    rtabmap = Node(
+        package='rtabmap_slam',
+        executable='rtabmap',
+        name='rtabmap',
+        output='screen',
+        parameters=[{**slam_params,
+                     # Odometry comes from TF, which carries no covariance, so
+                     # this fixed per-link variance is all RTAB-Map knows about
+                     # how wrong each odometry step can be.
+                     'odom_tf_linear_variance': odom_linear_variance}],
+        remappings=remaps + [('odom', odom_topic)],
+        arguments=['-d'],   # delete the previous database on start
+    )
+
+    # viz:=false for batch evaluation runs. rtabmap_viz is a passive
+    # subscriber, so dropping it does not change what RTAB-Map computes -- but
+    # it is a Qt/GPU client, and leaving it out keeps an automated sweep from
+    # opening a window per run and from competing for the GPU with the sim.
+    viz = Node(
+        package='rtabmap_viz',
+        executable='rtabmap_viz',
+        name='rtabmap_viz',
+        output='screen',
+        parameters=[{**COMMON, 'subscribe_scan_cloud': use_lidar}],
+        remappings=remaps + [('odom', odom_topic)],
+    )
+    nodes.append(rtabmap)
+    if use_viz:
+        nodes.append(viz)
+    return nodes
+
+
+def generate_launch_description():
+    return LaunchDescription([
+        DeclareLaunchArgument(
+            'odom_source', default_value='wheel',
+            description="'wheel' for EKF wheel+IMU, 'visual' for RGB-D, 'icp' for LiDAR ICP"),
+        DeclareLaunchArgument(
+            'odom_linear_variance', default_value='0.001',
+            description='per-link odometry variance, m^2, when odometry is read from TF'),
+        DeclareLaunchArgument(
+            'viz', default_value='true',
+            description='run rtabmap_viz; false for headless batch runs'),
+        DeclareLaunchArgument(
+            'lidar', default_value='true',
+            description='use the 3D LiDAR for registration and the grid; false is camera-only'),
+        DeclareLaunchArgument(
+            'lidar_range_max', default_value='0.0',
+            description='LiDAR range cap for ICP and the grid, m, 0 = off; see the wall rule above'),
+        OpaqueFunction(function=launch_setup),
+    ])

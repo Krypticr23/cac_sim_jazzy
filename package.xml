@@ -1,0 +1,44 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>cac_sim</name>
+  <version>0.2.0</version>
+  <description>
+    Gazebo Harmonic simulation of the Caterpillar Autonomy Challenge 2026 arena,
+    with an RTAB-Map SLAM stack for a single-camera rover. Targets ROS 2 Jazzy
+    on Ubuntu 24.04; the Humble/Fortress line is frozen in the cac_sim repo.
+  </description>
+  <maintainer email="krishnar.ft@gmail.com">Team MOVIS</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>xacro</exec_depend>
+  <exec_depend>robot_state_publisher</exec_depend>
+  <exec_depend>robot_localization</exec_depend>
+  <exec_depend>ros_gz_sim</exec_depend>
+  <exec_depend>ros_gz_bridge</exec_depend>
+  <exec_depend>ros_gz_image</exec_depend>
+  <exec_depend>rtabmap_slam</exec_depend>
+  <exec_depend>rtabmap_odom</exec_depend>
+  <exec_depend>rtabmap_viz</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+
+  <!-- Marker detection and the A -> B -> C route -->
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>aruco_msgs</exec_depend>
+  <exec_depend>cv_bridge</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>tf2_msgs</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

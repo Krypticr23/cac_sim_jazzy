@@ -1,0 +1,431 @@
+<?xml version="1.0" ?>
+<!--
+  Caterpillar Autonomy Challenge 2026 arena, for Gazebo Harmonic.
+
+  DESIGN NOTE, READ THIS BEFORE ADDING WALLS
+  ==========================================
+  This world has NO ARENA WALLS, and that is deliberate.
+
+  The rulebook forbids using the walls for mapping, autonomous navigation or
+  collision avoidance, and requires the team to prove to the inspection judges
+  that the autonomy stack does not rely on them. In a 9 m x 5 m box the walls
+  are by far the strongest geometry in the scene, so if you simulate them your
+  SLAM front end will silently lock onto them and you will not discover the
+  problem until inspection day.
+
+  Building the world open-field makes the rule structural instead of a
+  discipline you have to remember. Everything the robot is allowed to localise
+  against is here: terrain relief, boulders, the central support column, and
+  the four starting-zone markers.
+
+  Coordinate frame: origin at the CENTRE of the arena, so it spans
+  x -4.5..4.5 and y -2.5..2.5. It used to sit at the corner nearest the
+  starting zone; see the note on arena_terrain's pose for why it moved.
+  X along the 9 m length, Y across the 5 m width, Z up.
+
+  Zone boundaries below are approximated from the rulebook schematic, which is
+  not fully dimensioned. Measure the real arena and correct them.
+-->
+<sdf version="1.9">
+  <world name="cac_arena">
+
+    <physics name="1ms" type="ignored">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+      <max_contacts>4</max_contacts>
+      <dart>
+        <!-- ODE detector: the only DART collision detector that supports a
+             heightmap. PGS solver: the default Dantzig LCP froze the sim at
+             RTF 0.0001 under a two-layer heap of 123 sand cubes. -->
+        <collision_detector>ode</collision_detector>
+        <solver>
+          <solver_type>pgs</solver_type>
+        </solver>
+      </dart>
+    </physics>
+
+    <plugin filename="gz-sim-physics-system"
+            name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system"
+            name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system"
+            name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-sensors-system"
+            name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <plugin filename="gz-sim-imu-system"
+            name="gz::sim::systems::Imu"/>
+    <plugin filename="gz-sim-contact-system"
+            name="gz::sim::systems::Contact"/>
+
+    <gravity>0 0 -9.81</gravity>
+
+    <scene>
+      <ambient>0.45 0.45 0.45 1</ambient>
+      <background>0.15 0.17 0.20 1</background>
+      <grid>false</grid>
+    </scene>
+
+    <!--
+      Single directional light with a low elevation. Indoor arena lighting is
+      usually flatter than this, but a low sun angle throws long shadows off
+      the boulders and crater rims, which is the honest hard case for a depth
+      camera. Raise the Z component if you want an easier scene.
+    -->
+    <light type="directional" name="sun">
+      <cast_shadows>true</cast_shadows>
+      <pose>0 0 8 0 0 0</pose>
+      <diffuse>0.9 0.88 0.84 1</diffuse>
+      <specular>0.25 0.25 0.25 1</specular>
+      <direction>-0.4 0.5 -0.75</direction>
+    </light>
+
+    <!-- =====================================================================
+         Terrain: 9 m x 5 m sand bed with craters baked into the heightmap.
+         Regenerate with scripts/gen_terrain.py, passing a fresh seed value for
+         each test run so you do not overfit the planner to one obstacle layout.
+         ===================================================================== -->
+    <!--
+      The arena spans x 0..9, y 0..5, so the heightmap centre belongs at
+      (4.5, 2.5). Put that offset on the MODEL pose, not in the heightmap's
+      own <pos>: gz-physics ignores <pos> when it builds the collision
+      heightfield, while gz-rendering honours it for the visual. That split
+      put the collision terrain at x -4.5..4.5, y -2.5..2.5 with the sand
+      drawn 4.5 m away from where it could actually be driven on, which is
+      what dumped the rover off the collision edge at spawn.
+    -->
+    <model name="arena_terrain">
+      <static>true</static>
+      <!-- ARENA IS CENTRED ON THE WORLD ORIGIN. The frame used to put (0, 0) at
+           the corner nearest the starting zone, which meant this model had to sit
+           at (4.5, 2.5) to centre a 9 x 5 heightmap over it. That offset is also
+           where the two halves of Gazebo disagree: gz-physics and gz-rendering do
+           not apply it the same way, so the collision surface was correct while
+           the terrain was DRAWN several metres away, and every model appeared to
+           float beside the map. With the pose at zero there is no offset left for
+           them to disagree about. -->
+      <pose>0 0 0 0 0 0</pose>
+      <link name="terrain_link">
+        <collision name="terrain_collision">
+          <geometry>
+            <heightmap>
+              <uri>model://arena_terrain/materials/textures/terrain.png</uri>
+              <size>9 5 0.3990</size>
+            </heightmap>
+          </geometry>
+          <surface>
+            <!-- 0x01. The loader bucket carries 0x02 and so passes through the
+                 terrain while still hitting the sand cubes (0x03); see the
+                 loader section of urdf/rover.urdf.xacro. Wheels, rocks and
+                 everything else keep the default 0xFF and collide as before. -->
+            <contact>
+              <collide_bitmask>0x01</collide_bitmask>
+            </contact>
+            <friction>
+              <ode>
+                <!-- Loose dry sand. Lower than a hard floor on purpose: if your
+                     controller only works at mu=1.0 it will not work here. -->
+                <mu>0.55</mu>
+                <mu2>0.55</mu2>
+              </ode>
+            </friction>
+          </surface>
+        </collision>
+        <visual name="terrain_visual">
+          <geometry>
+            <heightmap>
+              <use_terrain_paging>false</use_terrain_paging>
+              <texture>
+                <diffuse>model://arena_terrain/materials/textures/sand_diffuse.png</diffuse>
+                <normal>model://arena_terrain/materials/textures/sand_normal.png</normal>
+                <size>1</size>
+              </texture>
+              <uri>model://arena_terrain/materials/textures/terrain.png</uri>
+              <size>9 5 0.3990</size>
+            </heightmap>
+          </geometry>
+        </visual>
+      </link>
+    </model>
+
+    <!-- =====================================================================
+         Boulder obstacles. Rulebook: at least three, 30 to 40 cm diameter,
+         random heights, randomly placed before each attempt.
+         Move these between runs. A planner tuned to fixed boulder positions
+         will not survive the judges randomising the layout.
+         ===================================================================== -->
+    <model name="boulder_1">
+      <static>true</static>
+      <pose>-1.9 1.1 0.36 0.2 0.1 0.4</pose>
+      <link name="link">
+        <collision name="collision">
+          <geometry><sphere><radius>0.18</radius></sphere></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><sphere><radius>0.18</radius></sphere></geometry>
+          <material>
+            <ambient>0.32 0.30 0.28 1</ambient>
+            <diffuse>0.42 0.39 0.36 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="boulder_2">
+      <static>true</static>
+      <pose>-0.4 0.55 0.33 0 0.3 1.1</pose>
+      <link name="link">
+        <collision name="collision">
+          <geometry><box><size>0.34 0.30 0.26</size></box></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><box><size>0.34 0.30 0.26</size></box></geometry>
+          <material>
+            <ambient>0.30 0.28 0.26 1</ambient>
+            <diffuse>0.40 0.37 0.34 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="boulder_3">
+      <static>true</static>
+      <pose>0.05 -1.65 0.37 0.4 0.2 2.0</pose>
+      <link name="link">
+        <collision name="collision">
+          <geometry><sphere><radius>0.20</radius></sphere></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><sphere><radius>0.20</radius></sphere></geometry>
+          <material>
+            <ambient>0.34 0.31 0.29 1</ambient>
+            <diffuse>0.44 0.41 0.38 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Central support column. A permanent structural obstacle, and unlike the
+         walls it is legal to perceive and avoid. -->
+    <model name="support_column">
+      <static>true</static>
+      <pose>0 0 1.05 0 0 0</pose>
+      <link name="link">
+        <collision name="collision">
+          <geometry><cylinder><radius>0.13</radius><length>2.1</length></cylinder></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><cylinder><radius>0.13</radius><length>2.1</length></cylinder></geometry>
+          <material>
+            <ambient>0.22 0.22 0.24 1</ambient>
+            <diffuse>0.35 0.35 0.38 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- =====================================================================
+         Navigation markers: four ArUco tags on the starting-zone perimeter.
+
+         Rule compliance baked in here:
+           * markers only, no beacons, so 4 is the cap
+           * all plates span 0.20 to 0.60 m above grade, inside the 60 cm limit
+           * all on the starting-zone perimeter, none in the obstacle,
+             excavation or berm zones, none on the floor
+         If you switch to a mixed configuration the cap drops to 3 markers
+         plus 2 beacons, and you must declare it before the run.
+
+         HEIGHT, READ THIS BEFORE MOVING A MARKER. The sand grade is 0.35 m in
+         world Z, not 0. These plates used to sit at Z 0.45, which buried
+         their bottom 0.10 m in the terrain and left the detector looking at a
+         cropped tag. Model poses are now on the ground plane (Z 0) and the
+         plate is lifted 0.40 m above grade inside the link, so the numbers
+         you edit are plan coordinates and nothing else moves.
+
+         The 0.40 m plate carries a 0.30 m black marker plus quiet zone.
+         Whatever you change this to, change it in the detector too:
+         marker_mission and aruco_detector both take marker_length.
+         ===================================================================== -->
+    <model name="marker_0">
+      <static>true</static>
+      <pose>-4.45 -1.3 0 0 0 0.0000</pose>
+      <link name="link">
+        <!-- Stand. Sunk 0.35 m into the sand so the plate is carried, not floating.
+             Set 0.04 m behind the plate (half plate thickness + post radius):
+             centred, the 0.06 m post stood proud of the 0.02 m plate and
+             covered the tag border, so no marker was ever detected. -->
+        <collision name="post_collision">
+          <pose>-0.0400 0 0.3750 0 0 0</pose>
+          <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+        </collision>
+        <visual name="post_visual">
+          <pose>-0.0400 0 0.3750 0 0 0</pose>
+          <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+          <material>
+            <ambient>0.18 0.18 0.20 1</ambient>
+            <diffuse>0.28 0.28 0.30 1</diffuse>
+          </material>
+        </visual>
+        <!-- Marker plate. Its +X face carries the tag, so <pose> yaw aims the tag. -->
+        <collision name="plate_collision">
+          <pose>0 0 0.7500 0 0 0</pose>
+          <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+        </collision>
+        <visual name="plate_visual">
+          <pose>0 0 0.7500 0 0 0</pose>
+          <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+          <material>
+            <!-- metalness 0 and a matte roughness matter: the ogre2 default of 0.5
+                 renders the plate as dark reflective metal and the detector loses
+                 the black/white contrast it thresholds on. -->
+            <ambient>1 1 1 1</ambient>
+            <diffuse>1 1 1 1</diffuse>
+            <specular>0 0 0 1</specular>
+            <pbr><metal>
+              <albedo_map>model://markers/materials/textures/aruco_0.png</albedo_map>
+              <metalness>0.0</metalness>
+              <roughness>0.9</roughness>
+            </metal></pbr>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="marker_1">
+      <static>true</static>
+      <pose>-4.45 1.1 0 0 0 0.0000</pose>
+      <link name="link">
+        <!-- Stand. Sunk 0.35 m into the sand so the plate is carried, not floating.
+             Set 0.04 m behind the plate (half plate thickness + post radius):
+             centred, the 0.06 m post stood proud of the 0.02 m plate and
+             covered the tag border, so no marker was ever detected. -->
+        <collision name="post_collision">
+          <pose>-0.0400 0 0.3750 0 0 0</pose>
+          <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+        </collision>
+        <visual name="post_visual">
+          <pose>-0.0400 0 0.3750 0 0 0</pose>
+          <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+          <material>
+            <ambient>0.18 0.18 0.20 1</ambient>
+            <diffuse>0.28 0.28 0.30 1</diffuse>
+          </material>
+        </visual>
+        <!-- Marker plate. Its +X face carries the tag, so <pose> yaw aims the tag. -->
+        <collision name="plate_collision">
+          <pose>0 0 0.7500 0 0 0</pose>
+          <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+        </collision>
+        <visual name="plate_visual">
+          <pose>0 0 0.7500 0 0 0</pose>
+          <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+          <material>
+            <!-- metalness 0 and a matte roughness matter: the ogre2 default of 0.5
+                 renders the plate as dark reflective metal and the detector loses
+                 the black/white contrast it thresholds on. -->
+            <ambient>1 1 1 1</ambient>
+            <diffuse>1 1 1 1</diffuse>
+            <specular>0 0 0 1</specular>
+            <pbr><metal>
+              <albedo_map>model://markers/materials/textures/aruco_1.png</albedo_map>
+              <metalness>0.0</metalness>
+              <roughness>0.9</roughness>
+            </metal></pbr>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="marker_2">
+      <static>true</static>
+      <pose>-3.4 -2.45 0 0 0 1.5708</pose>
+      <link name="link">
+        <!-- Stand. Sunk 0.35 m into the sand so the plate is carried, not floating.
+             Set 0.04 m behind the plate (half plate thickness + post radius):
+             centred, the 0.06 m post stood proud of the 0.02 m plate and
+             covered the tag border, so no marker was ever detected. -->
+        <collision name="post_collision">
+          <pose>-0.0400 0 0.3750 0 0 0</pose>
+          <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+        </collision>
+        <visual name="post_visual">
+          <pose>-0.0400 0 0.3750 0 0 0</pose>
+          <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+          <material>
+            <ambient>0.18 0.18 0.20 1</ambient>
+            <diffuse>0.28 0.28 0.30 1</diffuse>
+          </material>
+        </visual>
+        <!-- Marker plate. Its +X face carries the tag, so <pose> yaw aims the tag. -->
+        <collision name="plate_collision">
+          <pose>0 0 0.7500 0 0 0</pose>
+          <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+        </collision>
+        <visual name="plate_visual">
+          <pose>0 0 0.7500 0 0 0</pose>
+          <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+          <material>
+            <!-- metalness 0 and a matte roughness matter: the ogre2 default of 0.5
+                 renders the plate as dark reflective metal and the detector loses
+                 the black/white contrast it thresholds on. -->
+            <ambient>1 1 1 1</ambient>
+            <diffuse>1 1 1 1</diffuse>
+            <specular>0 0 0 1</specular>
+            <pbr><metal>
+              <albedo_map>model://markers/materials/textures/aruco_2.png</albedo_map>
+              <metalness>0.0</metalness>
+              <roughness>0.9</roughness>
+            </metal></pbr>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="marker_3">
+      <static>true</static>
+      <pose>-3.4 2.45 0 0 0 -1.5708</pose>
+      <link name="link">
+        <!-- Stand. Sunk 0.35 m into the sand so the plate is carried, not floating.
+             Set 0.04 m behind the plate (half plate thickness + post radius):
+             centred, the 0.06 m post stood proud of the 0.02 m plate and
+             covered the tag border, so no marker was ever detected. -->
+        <collision name="post_collision">
+          <pose>-0.0400 0 0.3750 0 0 0</pose>
+          <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+        </collision>
+        <visual name="post_visual">
+          <pose>-0.0400 0 0.3750 0 0 0</pose>
+          <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+          <material>
+            <ambient>0.18 0.18 0.20 1</ambient>
+            <diffuse>0.28 0.28 0.30 1</diffuse>
+          </material>
+        </visual>
+        <!-- Marker plate. Its +X face carries the tag, so <pose> yaw aims the tag. -->
+        <collision name="plate_collision">
+          <pose>0 0 0.7500 0 0 0</pose>
+          <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+        </collision>
+        <visual name="plate_visual">
+          <pose>0 0 0.7500 0 0 0</pose>
+          <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+          <material>
+            <!-- metalness 0 and a matte roughness matter: the ogre2 default of 0.5
+                 renders the plate as dark reflective metal and the detector loses
+                 the black/white contrast it thresholds on. -->
+            <ambient>1 1 1 1</ambient>
+            <diffuse>1 1 1 1</diffuse>
+            <specular>0 0 0 1</specular>
+            <pbr><metal>
+              <albedo_map>model://markers/materials/textures/aruco_3.png</albedo_map>
+              <metalness>0.0</metalness>
+              <roughness>0.9</roughness>
+            </metal></pbr>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+  </world>
+</sdf>

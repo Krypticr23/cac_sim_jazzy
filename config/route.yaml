@@ -1,0 +1,93 @@
+# A -> B -> C marker route for the marker-navigation demo.
+#
+# ONE SOURCE OF TRUTH. scripts/gen_route_markers.py reads this file to emit
+# models/route_markers/model.sdf, and marker_mission.py reads it as ROS
+# parameters. Edit here, re-run the generator, rebuild. Never hand-edit
+# model.sdf: it is generated and carries a banner saying so.
+#
+# NOT RULE-LEGAL. CAC 2026 caps you at four markers, all on the starting-zone
+# perimeter. These three sit out in the arena, so they are spawned only when
+# sim.launch.py is given route_markers:=true, and cac_arena.sdf itself stays
+# clean. See README, "Marker-guided A -> B -> C".
+#
+# Waypoints are where base_footprint should come to rest. Each marker is
+# planted `standoff` metres beyond its waypoint, along the approach heading,
+# facing back down that heading, so stopping `standoff` from the plate puts
+# the rover on the waypoint. Legs were chosen for straight-line clearance
+# against the seed-0 obstacle layout; re-run the generator after any change to
+# the boulders, the column or the terrain seed, and read the clearance table.
+/**:
+  ros__parameters:
+    # Marker IDs to visit, in order. IDs 0-3 are the competition wall markers.
+    route_ids: [4, 5, 6]
+    route_names: ["A", "B", "C"]
+
+    # What each marker tells the rover to do on arrival, index-aligned with
+    # route_ids. The marker itself carries no payload beyond its ID -- an ArUco
+    # tag is a number, not a message -- so the instruction is this lookup,
+    # keyed by ID. That is also why a misdetected ID is dangerous: it does not
+    # just mislocalise the rover, it makes it perform the wrong action.
+    #
+    #   proceed  nothing to do here, carry on to the next marker
+    #   dig      slew to the dig site, fill the bucket, stow, carry on
+    #   dump     slew to the dump site, empty the bucket, stow, finish
+    route_actions: ["proceed", "dig", "dump"]
+
+    # Which way the arm slews to work, per marker, radians. Positive is left.
+    # The arm CANNOT work straight ahead: every marker is planted `standoff`
+    # (1.00 m) beyond its waypoint along the approach heading, and the bucket
+    # reaches about 1.0 m, so digging forward means digging into the marker
+    # post. Slewing sideways also keeps the tag in frame while the arm works.
+    # The arm CANNOT work straight ahead: every marker is planted `standoff`
+    # (1.00 m) beyond its waypoint along the approach heading, which is exactly
+    # where the bucket reaches, so digging forward means digging into the post.
+    # Nor can it work at +-pi/2: at that slew the arm swings through the vertical
+    # plane x = 0.50 and the front wheels reach x = 0.52, so the boom passes
+    # inside the wheel. The swing joint is limited to +-1.25 rad for that reason
+    # and these values sit inside it with margin.
+    work_swing: [0.0, -1.047, 1.047]
+
+    # Waypoint coordinates, arena frame, metres. Index-aligned with route_ids.
+    # C was (1.40, 4.00); with standoff 1.00 that planted tag 6 directly
+    # behind competition marker_3, which covered its border so it was never
+    # detected. (1.70, 3.90) puts the plate 0.28 m clear of marker_3.
+    # Centred on the arena instead of tucked into the western starting zone, but
+    # NOT on the geometric centre, and that is not a compromise anyone should undo
+    # without re-reading this.
+    #
+    # THE ARENA IS NOW CENTRED ON THE WORLD ORIGIN: it spans x -4.5..4.5 and
+    # y -2.5..2.5, and (0, 0) is the middle. The support column stands exactly on
+    # the origin, and every other keep-out is in the WEST half: boulder_2
+    # (-0.40, 0.55), crater_3 (-0.32, -0.80), crater_2 (-1.08, 0.83), boulder_3
+    # (0.05, -1.65), crater_1 (-1.40, -1.20), crater_4 (-0.96, 1.66), boulder_1
+    # (-1.90, 1.10). A route through the middle therefore threads the column with
+    # craters either side, and a search over diamond layouts found nothing closer
+    # than 1.27 m to the centre that clears a 0.37 m half-track plus margin, and
+    # those only by 0.11 m.
+    #
+    # This layout sits 1.40 m east of the origin and keeps 0.31 m of leg slack and
+    # 0.40 m at every waypoint: three times the margin for 0.13 m more offset. It
+    # is the centre of the arena's USABLE area, which is the thing that actually
+    # matters. Re-run gen_route_markers.py --check-only after any change.
+    waypoints_x: [2.40, 1.15, 0.80]
+    waypoints_y: [0.25, 0.60, -0.65]
+
+    # Pose the rover starts from, used only to aim marker A. Keep in step with
+    # the x/y/yaw defaults in sim.launch.py.
+    start_x: 2.05
+    start_y: -1.00
+
+    # Planar distance from base_footprint to the plate at which a waypoint
+    # counts as reached. This is also how far beyond the waypoint each marker
+    # is planted, so the two cancel and the rover stops on the waypoint.
+    #
+    # Floor: the camera is pitched 20 deg down with a 56 deg vertical FOV, so the
+    # bottom of the tag leaves the frame once base_footprint is closer than
+    # about 0.85 m to the plate. At the old 0.80 the tag vanished just before
+    # arrival, every time, and the rover spun in SEARCH until timeout.
+    standoff: 1.00
+
+    # Side of the black marker area, metres. The plate is larger because of the
+    # quiet zone. This is the number the pose solver scales by: get it wrong and
+    # every range is wrong by the same factor. Must match gen_markers.py.
+    marker_length: 0.30

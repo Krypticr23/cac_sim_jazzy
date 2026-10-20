@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""
+Build the competition replica: worlds/competition.sdf and its heightmap
+models/arena_terrain/materials/textures/terrain_competition.png, from the
+layout in arena_layout.py.
+
+    python3 scripts/gen_competition.py              # the schematic's layout
+    python3 scripts/gen_competition.py --seed 7     # a fresh obstacle-zone draw
+    colcon build --packages-select cac_sim          # worlds/ is installed, not linked
+    ros2 launch cac_sim sim.launch.py world:=competition x:=-3.5 y:=-1.5 yaw:=0
+
+The world keeps the name cac_arena, so every /world/cac_arena/... topic and
+service the scripts use works unchanged; only the file differs.
+
+What is copied from worlds/cac_arena.sdf: everything above the terrain
+(physics, plugins, scene, light) and the ArUco marker model. Read that file's
+header note first: there are deliberately NO WALLS, because the rulebook
+forbids using them, and a simulated wall is the easiest thing in the scene for
+SLAM to lock onto by accident. The arena boundary and the zones are drawn as
+flat painted strips (visual only, 2 cm proud of grade) so you can see them in
+the GUI; zones:=false at launch is not needed, they have no collision, but the
+camera does see them, and the real sand will have no such lines.
+"""
+
+import argparse
+import math
+import os
+import re
+
+import numpy as np
+from PIL import Image
+
+import arena_layout as A
+import gen_terrain
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PKG = os.path.dirname(HERE)
+GRADE = gen_terrain.BASE_LEVEL
+
+# Gazebo's heightmap puts image row 0 at the arena's FAR (+y) edge, i.e. the
+# image is a map seen from above with north up. gen_terrain carves in a grid
+# whose row index grows with y, so the rows are flipped on the way out.
+# Verified with probe spheres on the built world (2026-10-16).
+FLIP_ROWS = True
+
+# MARKER CLEARANCE. Plates stand 0.55-0.95 m up (world z), exactly the height
+# the lift arms sweep through as they rise. At (2.05, 0.55) marker 2's plate
+# overlapped the right lift arm (y +-0.33 off the centreline) of a rover spawned
+# at arena (1.0, 1.0) facing east, and raising the arm levered the rover 36 deg
+# onto its nose (2026-10-16). Keep plates >= 0.15 m outside the arm's lane
+# from the default spawn.
+# marker id -> (arena x, y, yaw the tag faces). Rulebook, markers only: at most
+# four; at most ONE on a wall, and only a wall touching the starting zone; the
+# rest on the starting-zone perimeter; plates within 60 cm of the floor.
+MARKERS = [
+    (0, 0.04, 1.00, 0.0),               # west wall, the one wall marker
+    (1, 1.00, 2.05, -math.pi / 2),      # north edge of the start zone, facing in
+    (2, 2.05, 0.25, math.pi),           # east edge, facing in; see MARKER CLEARANCE
+    (3, 2.05, 2.05, math.pi / 4),       # NE corner, facing out over the field
+]
+
+
+def heightmap(craters, seed):
+    h, _ = gen_terrain.build_terrain(seed, craters_fixed=craters)
+    peak = float(h.max())
+    g = np.round(h / peak * 255.0).astype(np.uint8)
+    if FLIP_ROWS:
+        g = np.flipud(g)
+    path = os.path.join(PKG, 'models', 'arena_terrain', 'materials', 'textures',
+                        'terrain_competition.png')
+    Image.fromarray(g, mode='L').save(path)
+    return peak
+
+
+def strip(name, x0, y0, x1, y1, rgb, w=0.04):
+    """A flat painted line from (x0, y0) to (x1, y1), arena frame."""
+    (wx0, wy0), (wx1, wy1) = A.to_world(x0, y0), A.to_world(x1, y1)
+    L = math.hypot(wx1 - wx0, wy1 - wy0)
+    yaw = math.atan2(wy1 - wy0, wx1 - wx0)
+    r, g, b = rgb
+    return f"""
+        <visual name="{name}">
+          <pose>{(wx0 + wx1) / 2:.3f} {(wy0 + wy1) / 2:.3f} {GRADE + 0.02:.3f} 0 0 {yaw:.4f}</pose>
+          <geometry><box><size>{L:.3f} {w} 0.004</size></box></geometry>
+          <material><ambient>{r} {g} {b} 1</ambient><diffuse>{r} {g} {b} 1</diffuse>
+            <emissive>{r * 0.4:.2f} {g * 0.4:.2f} {b * 0.4:.2f} 1</emissive></material>
+          <cast_shadows>false</cast_shadows>
+        </visual>"""
+
+
+def rect(name, box, rgb, w=0.04):
+    x0, x1, y0, y1 = box
+    return (strip(f'{name}_s', x0, y0, x1, y0, rgb, w) + strip(f'{name}_n', x0, y1, x1, y1, rgb, w)
+            + strip(f'{name}_w', x0, y0, x0, y1, rgb, w) + strip(f'{name}_e', x1, y0, x1, y1, rgb, w))
+
+
+def zones_model():
+    v = rect('arena', (0, A.ARENA_X, 0, A.ARENA_Y), (0.15, 0.15, 0.15), 0.06)
+    v += rect('start', A.START, (0.3, 0.85, 0.2))
+    v += strip('divider', A.OBSTACLE[1], 0, A.OBSTACLE[1], A.ARENA_Y, (0.1, 0.1, 0.1))
+    c = A.CONSTRUCTION
+    v += strip('constr_w', c[0], c[2], c[0], c[3], (0.1, 0.1, 0.1))
+    v += strip('constr_s', c[0], c[2], c[1], c[2], (0.1, 0.1, 0.1))
+    v += rect('berm_target', A.BERM_TARGET, (0.9, 0.15, 0.15))
+    bx, by = A.BERM_CENTRE
+    bw, bd = A.BERM_NOMINAL
+    v += rect('berm', (bx - bw / 2, bx + bw / 2, by - bd / 2, by + bd / 2), (0.2, 0.8, 0.3), 0.03)
+    return f"""
+    <!-- Zone markings, VISUAL ONLY: no collision, nothing physical. Arena
+         outline dark, starting zone green, zone dividers black, berm target
+         red, nominal berm green. Generated by scripts/gen_competition.py. -->
+    <model name="zone_markings">
+      <static>true</static>
+      <link name="link">{v}
+      </link>
+    </model>
+"""
+
+
+def boulder(i, x, y, r, rng):
+    wx, wy = A.to_world(x, y)
+    # "random heights": sunk by a random fraction, so some stand proud and
+    # some barely break the surface.
+    z = GRADE + r * rng.uniform(0.15, 0.6)
+    s = rng.uniform(0.32, 0.44)
+    return f"""
+    <model name="boulder_{i}">
+      <static>true</static>
+      <pose>{wx:.3f} {wy:.3f} {z:.3f} {rng.uniform(0, 1):.2f} {rng.uniform(0, 1):.2f} {rng.uniform(0, 3):.2f}</pose>
+      <link name="link">
+        <collision name="collision">
+          <geometry><sphere><radius>{r:.3f}</radius></sphere></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><sphere><radius>{r:.3f}</radius></sphere></geometry>
+          <material><ambient>{s - 0.1:.2f} {s - 0.12:.2f} {s - 0.14:.2f} 1</ambient>
+            <diffuse>{s:.2f} {s - 0.03:.2f} {s - 0.06:.2f} 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+"""
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--seed', type=int, default=None,
+                    help='draw a random obstacle-zone layout; omit for the schematic')
+    args = ap.parse_args()
+
+    if args.seed is None:
+        craters, boulders = A.SCHEMATIC_CRATERS, A.SCHEMATIC_BOULDERS
+    else:
+        craters, boulders = A.random_layout(args.seed)
+    peak = heightmap(craters, args.seed or 0)
+
+    src = open(os.path.join(PKG, 'worlds', 'cac_arena.sdf')).read()
+    header = src[:src.index('    <!-- =====================================================================\n         Terrain:')]
+    header = header.replace('Caterpillar Autonomy Challenge 2026 arena, for Gazebo Harmonic.',
+                            'COMPETITION REPLICA of the Caterpillar Autonomy Challenge 2026 arena,\n'
+                            '  GENERATED by scripts/gen_competition.py from arena_layout.py: edit those,\n'
+                            '  not this file. Base header copied from worlds/cac_arena.sdf.')
+    # 2 ms step: the cube contacts are solved on one core, and at 1 ms the
+    # mission ran at RTF 0.07 with a load aboard. Measured 2026-10-17 with 69
+    # cubes: RTF 0.44 at 1 ms, 0.74-0.86 at 2 ms, and a full mission dug, poured
+    # and unloaded the same. 4 ms is faster but the joint PID gains were tuned at
+    # 1 ms, and one 4 ms sample sagged to 0.45.
+    header = header.replace('<physics name="1ms" type="ignored">\n      <max_step_size>0.001</max_step_size>',
+                            '<physics name="2ms" type="ignored">\n      <max_step_size>0.002</max_step_size>')
+    terrain = re.search(r'    <model name="arena_terrain">.*?\n    </model>\n', src, re.S).group(0)
+    terrain = terrain.replace('terrain.png', 'terrain_competition.png')
+    terrain = re.sub(r'<size>9 5 [0-9.]+</size>', f'<size>9 5 {peak:.4f}</size>', terrain)
+    column = re.search(r'    <model name="support_column">.*?\n    </model>\n', src, re.S).group(0)
+    cx, cy = A.to_world(A.COLUMN[0], A.COLUMN[1])
+    column = column.replace('<pose>0 0 1.05 0 0 0</pose>', f'<pose>{cx:.3f} {cy:.3f} 1.05 0 0 0</pose>')
+    marker = re.search(r'    <model name="marker_0">.*?\n    </model>\n', src, re.S).group(0)
+
+    import random
+    rng = random.Random(args.seed or 0)
+    out = [header, terrain]
+    out += [boulder(i + 1, *b, rng) for i, b in enumerate(boulders)]
+    out.append(column)
+    for mid, x, y, yaw in MARKERS:
+        wx, wy = A.to_world(x, y)
+        m = marker.replace('marker_0', f'marker_{mid}').replace('aruco_0.png', f'aruco_{mid}.png')
+        m = re.sub(r'<pose>[-0-9.]+ [-0-9.]+ 0 0 0 [-0-9.]+</pose>',
+                   f'<pose>{wx:.3f} {wy:.3f} 0 0 0 {yaw:.4f}</pose>', m, count=1)
+        out.append(m)
+    out.append(zones_model())
+    out.append('  </world>\n</sdf>\n')
+    path = os.path.join(PKG, 'worlds', 'competition.sdf')
+    open(path, 'w').write(''.join(out))
+
+    print(f'wrote {path}')
+    print(f'heightmap peak {peak:.4f} m; layout: {"schematic" if args.seed is None else f"seed {args.seed}"}')
+    for c in craters:
+        print(f'  crater  arena ({c[0]:.2f}, {c[1]:.2f})  {2 * c[2] * 100:.0f} cm wide, '
+              f'{c[3] * 100:.0f} cm deep   [{A.zone_of(c[0], c[1])}]')
+    for b in boulders:
+        print(f'  boulder arena ({b[0]:.2f}, {b[1]:.2f})  {2 * b[2] * 100:.0f} cm   [{A.zone_of(b[0], b[1])}]')
+
+
+if __name__ == '__main__':
+    main()

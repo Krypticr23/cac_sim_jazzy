@@ -1,0 +1,127 @@
+<?xml version="1.0" ?>
+<!--
+  GENERATED FILE. Do not edit.
+  Produced by scripts/gen_route_markers.py from config/route.yaml.
+
+  Three ArUco marker stands marking the A -> B -> C demo route. Spawned into
+  the world at runtime by sim.launch.py when route_markers:=true, so that
+  cac_arena.sdf keeps exactly the four rule-legal starting-zone markers and
+  nothing else. This model is NOT rule-legal: CAC 2026 allows four markers
+  total, all on the starting-zone perimeter.
+
+  One static model with three links rather than three models, because
+  `ros_gz_sim create -file` spawns exactly one model per call.
+-->
+<sdf version="1.9">
+  <model name="route_markers">
+    <static>true</static>
+
+    <!-- Waypoint A at (2.40, 0.25); tag 4 planted beyond it,
+         facing back down the approach. -->
+    <link name="marker_4">
+      <pose>2.6696 1.2130 0 0 0 -1.8438</pose>
+      <collision name="post_collision">
+        <pose>-0.0400 0 0.3750 0 0 0</pose>
+        <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+      </collision>
+      <visual name="post_visual">
+        <pose>-0.0400 0 0.3750 0 0 0</pose>
+        <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+        <material>
+          <ambient>0.18 0.18 0.20 1</ambient>
+          <diffuse>0.28 0.28 0.30 1</diffuse>
+        </material>
+      </visual>
+      <collision name="plate_collision">
+        <pose>0 0 0.7500 0 0 0</pose>
+        <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+      </collision>
+      <visual name="plate_visual">
+        <pose>0 0 0.7500 0 0 0</pose>
+        <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+        <material>
+          <ambient>1 1 1 1</ambient>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0 0 0 1</specular>
+          <pbr><metal>
+            <albedo_map>model://markers/materials/textures/aruco_4.png</albedo_map>
+            <metalness>0.0</metalness>
+            <roughness>0.9</roughness>
+          </metal></pbr>
+        </material>
+      </visual>
+    </link>
+
+    <!-- Waypoint B at (1.15, 0.60); tag 5 planted beyond it,
+         facing back down the approach. -->
+    <link name="marker_5">
+      <pose>0.1870 0.8696 0 0 0 -0.2730</pose>
+      <collision name="post_collision">
+        <pose>-0.0400 0 0.3750 0 0 0</pose>
+        <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+      </collision>
+      <visual name="post_visual">
+        <pose>-0.0400 0 0.3750 0 0 0</pose>
+        <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+        <material>
+          <ambient>0.18 0.18 0.20 1</ambient>
+          <diffuse>0.28 0.28 0.30 1</diffuse>
+        </material>
+      </visual>
+      <collision name="plate_collision">
+        <pose>0 0 0.7500 0 0 0</pose>
+        <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+      </collision>
+      <visual name="plate_visual">
+        <pose>0 0 0.7500 0 0 0</pose>
+        <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+        <material>
+          <ambient>1 1 1 1</ambient>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0 0 0 1</specular>
+          <pbr><metal>
+            <albedo_map>model://markers/materials/textures/aruco_5.png</albedo_map>
+            <metalness>0.0</metalness>
+            <roughness>0.9</roughness>
+          </metal></pbr>
+        </material>
+      </visual>
+    </link>
+
+    <!-- Waypoint C at (0.80, -0.65); tag 6 planted beyond it,
+         facing back down the approach. -->
+    <link name="marker_6">
+      <pose>0.5304 -1.6130 0 0 0 1.2978</pose>
+      <collision name="post_collision">
+        <pose>-0.0400 0 0.3750 0 0 0</pose>
+        <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+      </collision>
+      <visual name="post_visual">
+        <pose>-0.0400 0 0.3750 0 0 0</pose>
+        <geometry><cylinder><radius>0.03</radius><length>0.7500</length></cylinder></geometry>
+        <material>
+          <ambient>0.18 0.18 0.20 1</ambient>
+          <diffuse>0.28 0.28 0.30 1</diffuse>
+        </material>
+      </visual>
+      <collision name="plate_collision">
+        <pose>0 0 0.7500 0 0 0</pose>
+        <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+      </collision>
+      <visual name="plate_visual">
+        <pose>0 0 0.7500 0 0 0</pose>
+        <geometry><box><size>0.02 0.4 0.4</size></box></geometry>
+        <material>
+          <ambient>1 1 1 1</ambient>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0 0 0 1</specular>
+          <pbr><metal>
+            <albedo_map>model://markers/materials/textures/aruco_6.png</albedo_map>
+            <metalness>0.0</metalness>
+            <roughness>0.9</roughness>
+          </metal></pbr>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>
