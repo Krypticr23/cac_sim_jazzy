@@ -96,7 +96,8 @@ RTABMAP_PARAMS = {
     # Visual registration with lidar:=false; LIDAR_PARAMS switches it to ICP.
     'Reg/Strategy': '0',
     'Reg/Force3DoF': 'true',          # planar arena, lock roll/pitch/z
-    'Vis/MinInliers': '12',           # low: sand gives few stable features
+    # 25, not 12: on bare sand a 12-inlier match is not evidence of anything.
+    'Vis/MinInliers': '25',
     'Vis/InlierDistance': '0.1',
 
     # --- Loop closure -------------------------------------------------------
@@ -109,6 +110,13 @@ RTABMAP_PARAMS = {
     'RGBD/AngularUpdate': '0.05',
     'RGBD/LinearUpdate': '0.05',
     'Rtabmap/LoopThr': '0.15',
+    # No loop closures against the last 30 nodes (~15 s of driving), where
+    # wheel+gyro odometry is better than any visual match on sand. 2026-10-20 a
+    # closure between nodes 11 apart (48->59) put two views 1.13 m apart (truth;
+    # odometry said 1.12) at the same spot, and the SLAM pose jumped from 0.21 to
+    # 0.91 m error and never came back. With STMSize 30 that pair cannot be tried.
+    # Reprocessing the run: boulders 8/9 either way, false cells 215 -> 182.
+    'Mem/STMSize': '30',
     'Mem/RehearsalSimilarity': '0.30',
 
     # --- Occupancy grid -----------------------------------------------------

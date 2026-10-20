@@ -38,6 +38,11 @@
 -->
 <robot name="cac_rover" xmlns:xacro="http://www.ros.org/wiki/xacro">
 
+  <!-- lidar_tilt_deg: pitch of the RPLidar, down positive. 17 is the sim's
+       terrain-profiling mount; 0 for a level mount, which 2D SLAM
+       (slam_toolbox, launch/rover_real.launch.py) needs. -->
+  <xacro:arg name="lidar_tilt_deg" default="17"/>
+
   <!-- Extrusion box frame; see the base section. Set these from the CAD. -->
   <xacro:property name="frame_l" value="1.10"/>
   <xacro:property name="frame_w" value="0.60"/>
@@ -575,7 +580,7 @@
        rover itself (2026-10-17). Position drawn in
        ~/Desktop/rplidar_position_closeup.png. -->
   <xacro:property name="lidar_z" value="${0.90 - wheel_r}"/>   <!-- base_link z -->
-  <xacro:property name="lidar_tilt" value="${radians(17)}"/>
+  <xacro:property name="lidar_tilt" value="${radians(float($(arg lidar_tilt_deg)))}"/>
   <link name="lidar_link">
     <inertial>
       <mass value="0.19"/>

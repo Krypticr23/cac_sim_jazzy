@@ -18,6 +18,8 @@ install(DIRECTORY
 install(PROGRAMS
   scripts/aruco_detector.py
   scripts/marker_mission.py
+  # Real-rover bridge: /cmd_vel <-> motor controller (firmware/rover_base).
+  scripts/rover_bridge.py
   # The arm stack. arm_control.py imports arm_kinematics.py as a sibling, so both
   # have to land in the same directory or the import fails only when run through
   # `ros2 run` and not when run directly out of scripts/ during debugging.

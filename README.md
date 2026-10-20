@@ -23,6 +23,7 @@ as a backup.
 - [Prerequisites](#prerequisites)
 - [Install and build](#install-and-build)
 - [Running it](#running-it)
+- [Real rover: drive and map with the RPLidar](#real-rover-drive-and-map-with-the-rplidar)
 - [Repository layout](#repository-layout)
 - [Known limitations](#known-limitations)
 
@@ -136,6 +137,7 @@ pouring or driving.
 | OS | Ubuntu 24.04 |
 | ROS 2 | Jazzy |
 | Gazebo | Harmonic (gz-sim 8, the ROS-vendored packages) |
+| slam_toolbox, rplidar_ros | real rover only, see [below](#real-rover-drive-and-map-with-the-rplidar) |
 | Python | 3.12 (system), numpy 1.26, OpenCV 4.6 |
 | GPU | Optional, but needed for usable camera and lidar rendering speed and for YOLO. Tested on an RTX 4050 |
 
@@ -257,6 +259,78 @@ ID. `pkill -f` is unreliable here and can match your own shell.
 
 ---
 
+## Real rover: drive and map with the RPLidar
+
+Basic bring-up for the physical rover: drive it by keyboard and build a 2D map
+with the RPLidar. This is separate from the simulation and does not use the
+RealSense or YOLO yet.
+
+```
+ keyboard / nav  --/cmd_vel-->  rover_bridge.py  --USB serial-->  Arduino (rover_base.ino)  -->  motor driver
+                                      |   <-- "E <ticks> <ticks>" encoders ---|
+                                      +--> /odom, TF odom->base_footprint
+ RPLidar  --> rplidar_ros --> /scan --> slam_toolbox --> /map, TF map->odom
+```
+
+**1. Firmware.** Open `firmware/rover_base/rover_base.ino` in the Arduino IDE.
+Set the pins, `WHEEL_RADIUS`, `TICKS_PER_REV`, `MAX_SPEED_MPS` and
+`HAVE_ENCODERS` for your hardware, then upload it. It expects one PWM pin and
+one direction pin per side, with the two motors on each side wired in parallel;
+edit `setMotor()` if your driver differs. It stops the motors by itself if the
+bridge goes quiet for 0.5 s.
+
+Serial protocol, 115200 baud, ASCII lines:
+
+| Direction | Line | Meaning |
+|---|---|---|
+| host to board | `V <left m/s> <right m/s>` | target wheel speeds, sent at 20 Hz |
+| host to board | `S` | stop now |
+| board to host | `E <left ticks> <right ticks>` | cumulative encoder counts, every 20 ms |
+| board to host | `I <text>` | info message |
+
+**2. Packages** (on the rover's computer):
+
+```bash
+sudo apt install ros-jazzy-rplidar-ros ros-jazzy-slam-toolbox ros-jazzy-teleop-twist-keyboard \
+                 ros-jazzy-nav2-map-server python3-serial
+sudo usermod -aG dialout $USER     # serial port access; log out and back in
+```
+
+**3. Mount the RPLidar level** for this. slam_toolbox is 2D, so the scan
+must be horizontal. The 17 deg tilt used in the sim is for the
+RTAB-Map terrain-profiling setup, not for this.
+
+**4. Run** (find the ports with `ls /dev/ttyUSB* /dev/ttyACM*`):
+
+```bash
+ros2 launch cac_sim rover_real.launch.py lidar_port:=/dev/ttyUSB0 mcu_port:=/dev/ttyACM0 rviz:=true
+#   lidar_baud:=115200 (A1, A2M8) | 256000 (A2M12, A3) | 1000000 (S2)
+#   encoders:=false     no encoders: odometry is dead-reckoned from the commands
+ros2 run teleop_twist_keyboard teleop_twist_keyboard     # second terminal: i forward, j/l turn, k stop
+ros2 run nav2_map_server map_saver_cli -f ~/arena_map    # save the map
+```
+
+`rover_bridge.py` stops the rover if `/cmd_vel` goes quiet for 0.5 s, if the
+serial link drops, or on `ros2 topic pub --once /estop std_msgs/msg/Bool "{data: true}"`.
+Its link state is on `/rover/status`. Speed is capped at 0.30 m/s and
+0.8 rad/s; change `max_linear` and `max_angular` to adjust.
+
+**5. Calibrate**, with the wheels off the ground first, then on the floor:
+- **Direction:** a forward command must move both sides forward. If not, flip `INVERT_L`/`INVERT_R` in the firmware.
+- **Distance:** drive 2 m and compare `/odom` with a tape measure. Fix `ticks_per_rev` or `wheel_radius`.
+- **Turning:** command a full turn. Skid steer slips sideways to turn, so wheel odometry over-reports the angle. Raise the bridge's `track_scale` parameter until `/odom` reads 360 deg. In the sim it needed about 3.6x.
+
+Tested so far against a simulated board on a virtual serial port, not on
+hardware. Commanded motion and published odometry agreed to the millimetre and
+0.1 deg, and the rover stopped when commands ended.
+
+**The wall rule still applies.** A level 2D scan in the arena sees mostly the
+walls, and the rules forbid mapping or navigating on them in competition. Use
+this map for bring-up and testing. For competition, use the RealSense + tilted
+RPLidar setup described above.
+
+---
+
 ## Repository layout
 
 ```
@@ -266,6 +340,9 @@ worlds/cac_arena.sdf         earlier general arena with the ArUco marker route
 launch/sim.launch.py         Gazebo, robot spawn, ROS <-> Gazebo bridges
 launch/rtabmap.launch.py     EKF + RTAB-Map (+ rtabmap_viz)
 launch/marker_nav.launch.py  ArUco marker detection and route following (cac_arena world)
+launch/rover_real.launch.py  REAL rover: RPLidar driver + rover_bridge + slam_toolbox (+ RViz)
+config/slam_toolbox_rover.yaml, config/rover_real.rviz   for rover_real.launch.py
+firmware/rover_base/         Arduino motor + encoder firmware for rover_bridge.py
 config/mapping.rviz          RViz view: map, lidar, robot, YOLO
 config/route.yaml            marker route for cac_arena
 models/                      terrain heightmaps, ArUco markers, sand pile
@@ -277,6 +354,7 @@ scripts/
   competition_mission.py     the 2-cycle dig / carry / unload mission
   loader_mission.py          loader primitives (lane holding, pivot-point steering, arm moves)
   spawn_cubes.py             spawns the cube pile to dig
+  rover_bridge.py            REAL rover: /cmd_vel <-> motor controller over serial, /odom
   yolo_obstacles.py          YOLO on the RealSense, detections into the map
   yolo_dataset.py            auto-labelled YOLO training images from the simulator
   aruco_detector.py, marker_mission.py, gen_markers.py, gen_route_markers.py
