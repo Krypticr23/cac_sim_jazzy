@@ -1,272 +1,314 @@
 # cac_sim
 
-Gazebo Harmonic simulation of the Caterpillar Autonomy Challenge 2026 arena, with an RTAB-Map
-SLAM stack for a single-camera rover. Targets **ROS 2 Jazzy on Ubuntu 24.04**.
+A Gazebo simulation of a rover for the **Caterpillar Autonomy Challenge 2026**, built on
+**ROS 2 Jazzy + Gazebo Harmonic (Ubuntu 24.04)**.
 
-This is no longer a skeleton. The rover drives, the camera intrinsics are verified against
-renderer geometry, an ArUco A → B → C route completes end-to-end, and RTAB-Map maps a full
-18-waypoint coverage tour without dropping a frame. What is *not* solved is metric accuracy:
-loop closure fails on sand-on-sand imagery, so the map is still metres wrong in places. See
-**Where this actually stands** below.
+The rover drives out of the starting zone, crosses the obstacle field, digs material in the
+excavation zone, carries it in an onboard hopper, reverses onto the berm target and unloads it
+there, twice. While it does that, RTAB-Map builds an obstacle map from an Intel RealSense depth
+camera and a tilted 2D RPLidar. A YOLO detector on the camera can add obstacles to that map
+as a backup.
 
-> **Repo lineage.** This repo is the Jazzy + Harmonic line. The Humble + Fortress line is frozen
-> at `~/cac_ws/src/cac_sim` and carries a `COLCON_IGNORE` so it does not build. Both declare the
-> ROS package name `cac_sim`, which is deliberate — every `ros2 launch cac_sim ...` command and
-> every `GZ_SIM_RESOURCE_PATH` entry stays valid — but it also means **only one of them may be
-> visible to colcon at a time.**
-
----
-
-## Three rules that shaped every design decision here
-
-Read these before you change anything, because each one closes off an approach that would
-otherwise be obvious.
-
-**1. Cameras are scored against you.** Zero cameras scores 120 points, one camera 60, two
-cameras 0, and every camera beyond two costs another 30. So the rover carries exactly one camera
-and the whole stack is built around that. A second camera is not a free upgrade, it costs 60
-points, which is more than half the lowest autonomy tier.
-
-This is worth a serious team conversation before you commit. A lidar plus beacon solution with
-no cameras is worth 120 points, but beacons cannot be decoded the way markers can, so you lose
-the absolute pose fixes that markers give you. One camera plus markers is the middle path this
-package assumes.
-
-**2. You cannot use the walls.** The rules forbid using arena walls for mapping, navigation or
-collision avoidance, and require you to prove it to the inspection judges. In a 9 x 5 m box the
-walls are the strongest geometry in the scene, so any SLAM front end will lock onto them if they
-exist.
-
-This is why `cac_arena.sdf` has no walls at all. Building them out makes the rule structural
-rather than something you have to keep remembering. Everything the robot may legally localise
-against is present: terrain relief, boulders, the central column, and the four starting-zone
-markers. If your stack works here it works at inspection.
-
-**3. No compass, no GPS.** The IMU in `rover.urdf.xacro` has no magnetometer element, so there
-is no compass contribution to explain away. The EKF config takes yaw *rate* and linear
-acceleration from the IMU but never absolute orientation. Keep it that way.
-
-A fourth rule shapes the route markers specifically: CAC bars marker placement on the arena
-floor, caps you at four markers placed during setup and removed afterwards, and penalises the
-"breadcrumbs" approach by 50 points. So `cac_arena.sdf` contains only the four rule-legal
-starting-zone markers. The A/B/C route stands are spawned **at runtime** by
-`gen_route_markers.py` and are an evaluation aid, not a competition subsystem —
-`route_markers:=false` leaves them out entirely.
+> **Status, honestly.** The dig-carry-unload mission works end to end. Mapping finds most of the
+> obstacles but the rover's position estimate is still about 0.25 m off. The mission steers on
+> simulator ground truth, not on the map, so it is an **evaluation harness, not yet autonomy**.
+> Details and numbers are in [What has been done](#what-has-been-done).
 
 ---
 
-## Setup
+## Contents
+
+- [The rover](#the-rover)
+- [What has been done](#what-has-been-done)
+- [Prerequisites](#prerequisites)
+- [Install and build](#install-and-build)
+- [Running it](#running-it)
+- [Repository layout](#repository-layout)
+- [Known limitations](#known-limitations)
+
+---
+
+## The rover
+
+| Part | In the model (`urdf/rover.urdf.xacro`) |
+|---|---|
+| Chassis | 1.10 x 0.60 x 0.50 m box of 20x20 aluminium extrusion, 0.10 m ground clearance, four-wheel skid steer (wheel radius 0.16 m) |
+| Hopper | Upper triangle of the frame, split on the side diagonal (top-front to bottom-rear). Sloped floor runs to a rear gate hinged at the top |
+| Electronics bay | Lower triangle, under the hopper floor |
+| Arm | 2-DOF loader pivoting low on the front posts. The bucket digs at the front and pours over the top into the hopper |
+| RealSense | D455-class RGB-D, 848x480, 87 deg FOV, 0.80 m up on a mast off the front-right corner |
+| RPLidar | 2D, A2-class (360 deg, 800 samples, 10 Hz, 0.15-12 m) on top of the same mast, **0.90 m up, pitched 17 deg down** |
+| IMU | Gyro and accelerometer, no magnetometer |
+
+Why the lidar is tilted: a level 2D scan at 0.30 m passed over the rocks and mostly saw the rover
+itself. The rulebook also forbids using the arena walls for mapping. Tilted down, the scan line
+meets the ground about 2.9 m ahead, so rocks show up as bumps in the line and dips show as gaps.
+
+---
+
+## What has been done
+
+### 1. A replica of the competition arena
+
+`scripts/arena_layout.py` holds the rulebook's arena schematic in arena coordinates: a 9 x 5 m
+arena with starting, obstacle, excavation and construction zones, the 1.5 x 0.9 m berm target,
+the support column, the craters and the boulders. `scripts/gen_competition.py` turns that into
+`worlds/competition.sdf` and a matching heightmap. `--seed N` draws a new random obstacle
+layout.
+
+The world deliberately has **no walls**. The rules forbid using them for navigation, so
+leaving them out makes sure nothing here can depend on them.
+
+### 2. A full dig, carry and unload mission
+
+`scripts/competition_mission.py` runs the whole cycle. The layout is chosen so that each cycle
+is one straight line: the dig lane and the berm sit on the same x. The rover digs facing
+south, so its rear gate already points at the berm. Each cycle it:
+
+1. drives forward to the near face of the pile (re-measured before every scoop),
+2. digs, lifts the bucket and pours over the top into the hopper,
+3. reverses straight up the lane, stopping short of material already on the berm,
+4. opens the gate and creeps forward in 8 cm steps until the hopper is empty.
+
+It turns only once, on the way in, because turning in place is this chassis's weakest move. It
+pivots about a point 0.30 m ahead of its origin, and the mission steers that point. Two cycles is
+the default. At the end it prints the volume in the target and the rulebook's
+volume-per-minute-per-kg score.
+
+Typical 2-cycle result: about 18-19 cubes carried per cycle and **26-32 cubes (0.10 m each)
+inside the berm target in about 2.9 sim-minutes**.
+
+### 3. Mapping with the RealSense and the tilted lidar
+
+`launch/rtabmap.launch.py` runs:
+
+- **robot_localization EKF**: wheel odometry for speed, **gyro alone for heading**. The wheels
+  of a skid steer over-report turning by about 3.6x. When their turn rate was fused, the
+  heading ended a mission 76 deg wrong. With gyro-only heading it stays within about 1 deg.
+- **RTAB-Map**: links between map nodes are matched visually from the camera. The occupancy grid is
+  built from **both** sensors: RealSense depth for the near field, the lidar line for 2.9 m and
+  beyond. Ground and obstacles are told apart by surface direction, not by height, so a
+  pitching chassis does not turn the floor into obstacles.
+
+Scored against the true boulder positions on the same recorded run:
+
+| Map built from | Boulders found (of 9) | False obstacle cells in the arena |
+|---|---|---|
+| Lidar only | 4 | 18 |
+| RealSense only | 8 | 8 |
+| **Both (the default)** | **8** | **8** |
+
+The two bugs this fixed:
+- **The rover's own bucket.** Folded up in travel pose, it sat just outside the box RTAB-Map uses
+  to ignore the rover, and left a trail of false obstacles along the whole path.
+- **Height-based ground detection.** It turned the whole floor into obstacles whenever the
+  chassis pitched about 4 deg.
+
+### 4. YOLO as a backup obstacle detector
+
+`scripts/yolo_obstacles.py` runs YOLO on the RealSense image. It reads the depth under each box,
+places the detection in the map frame through TF, merges repeat sightings, and publishes the
+confirmed obstacles to RViz.
+
+Off-the-shelf YOLO-World does **not** recognise the simulator's rocks, which are smooth grey
+spheres. So `scripts/yolo_dataset.py` generates training images automatically. A free-flying
+copy of the RealSense is moved around a separate headless world. Every boulder's true position is
+projected into each image and checked against the depth image, which correctly handles rocks
+that are half-buried, partly off-frame or hidden behind others. The cube pile is included so the
+model learns that cubes are not rocks. A 700-image set produced 10,513 rock boxes.
+
+**Not done yet:** fine-tuning a model on that set. On the real robot, use a model trained on
+real rock images; `--weights` accepts any YOLO model.
+
+### 5. Speed
+
+Physics is solved on a single CPU core, and the cube contacts dominate. Rendering already runs
+on the GPU. The competition world uses a **2 ms physics step**, which roughly doubles the
+real-time factor (0.44 to about 0.8 with the cubes spawned) with no visible change in digging,
+pouring or driving.
+
+---
+
+## Prerequisites
+
+| | Version used |
+|---|---|
+| OS | Ubuntu 24.04 |
+| ROS 2 | Jazzy |
+| Gazebo | Harmonic (gz-sim 8, the ROS-vendored packages) |
+| Python | 3.12 (system), numpy 1.26, OpenCV 4.6 |
+| GPU | Optional, but needed for usable camera and lidar rendering speed and for YOLO. Tested on an RTX 4050 |
+
+ROS packages:
 
 ```bash
-# ROS 2 Jazzy + Gazebo Harmonic on Ubuntu 24.04.
-sudo apt install ros-jazzy-rtabmap-ros ros-jazzy-robot-localization \
-                 ros-jazzy-ros-gz ros-jazzy-aruco-ros
+sudo apt install \
+  ros-jazzy-desktop \
+  ros-jazzy-ros-gz ros-jazzy-ros-gz-sim ros-jazzy-ros-gz-bridge ros-jazzy-ros-gz-image \
+  ros-jazzy-xacro ros-jazzy-robot-state-publisher ros-jazzy-robot-localization \
+  ros-jazzy-rtabmap-ros ros-jazzy-aruco-msgs ros-jazzy-cv-bridge \
+  python3-opencv python3-numpy python3-yaml python3-colcon-common-extensions
+```
 
+**Laptop GPUs (NVIDIA Optimus):** to render on the NVIDIA card rather than the integrated
+one, export these in every shell that runs Gazebo or RViz (for example from `~/.bashrc`):
+
+```bash
+export __NV_PRIME_RENDER_OFFLOAD=1
+export __GLX_VENDOR_LIBRARY_NAME=nvidia
+```
+
+**Optional, for YOLO only:** a separate Python environment, so PyTorch does not touch the system
+Python. numpy has to stay below 2, or `cv_bridge` breaks:
+
+```bash
+python3 -m venv --system-site-packages ~/cac_ws/yolo_venv
+~/cac_ws/yolo_venv/bin/pip install "numpy<2" ultralytics
+mkdir -p ~/cac_ws/yolo_models   # weights download here on first use
+```
+
+---
+
+## Install and build
+
+```bash
 mkdir -p ~/cac_ws/src && cd ~/cac_ws/src
-cp -r /path/to/cac_sim_jazzy .
-cd ~/cac_ws && colcon build --symlink-install
+git clone <this repo> cac_sim
+cd ~/cac_ws
+source /opt/ros/jazzy/setup.bash
+colcon build --symlink-install
 source install/setup.bash
 ```
 
-Run it:
+**Recommended in every shell:** keep ROS and Gazebo traffic on this machine. Otherwise a Wi-Fi
+reconnect mid-run cuts the mission off from the simulator, and it freezes silently.
 
 ```bash
-# terminal 1 — sim. gui:=false runs a true headless `gz sim -s` (~1.0 RTF, worth it for physics work)
-ros2 launch cac_sim sim.launch.py
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+export GZ_IP=127.0.0.1
+```
 
-# terminal 2 — SLAM
+The world and heightmap are already generated. To rebuild them, for example with a new random
+obstacle layout, run `python3 scripts/gen_competition.py [--seed N]` and then build again.
+
+---
+
+## Running it
+
+Each block goes in its own terminal, after `source ~/cac_ws/install/setup.bash` and the two
+exports above. Run the Python scripts from the repo directory, because they import each other.
+
+**1. Simulator** (Gazebo GUI opens; add `gui:=false` to run headless)
+
+```bash
+ros2 launch cac_sim sim.launch.py world:=competition x:=-3.5 y:=-1.5 yaw:=0 route_markers:=false
+```
+
+**2. The material to dig** (69 cubes on the excavation pad, wait for "confirmed in world: 69")
+
+```bash
+cd ~/cac_ws/src/cac_sim
+python3 scripts/spawn_cubes.py --at 3.2 -1.4 --cols 5 --rows 3 --benches 3 \
+    --yaw -1.5708 --pad 2.2 -1.4 3.4 1.6
+```
+
+**3. Mapping** (EKF + RTAB-Map with RealSense + lidar; opens `rtabmap_viz`)
+
+```bash
 ros2 launch cac_sim rtabmap.launch.py
-
-# terminal 3 — drive it
-ros2 run teleop_twist_keyboard teleop_twist_keyboard
+#   viz:=false                 no rtabmap_viz window
+#   lidar:=false               RealSense only
+#   odom_source:=visual|icp    alternative odometry sources (wheel+gyro EKF is the default)
 ```
 
-Or run the autonomous ArUco route instead of teleop:
+**4. The mission** (2 cycles by default; prints the berm score at the end)
 
 ```bash
-ros2 launch cac_sim marker_nav.launch.py
+python3 scripts/competition_mission.py              # --cycles N to change
 ```
 
-Regenerate the terrain with a new obstacle layout before each test:
+**5. Optional: YOLO and an RViz view of everything**
 
 ```bash
-python3 scripts/gen_terrain.py --seed 42
+~/cac_ws/yolo_venv/bin/python scripts/yolo_obstacles.py --log /tmp/yolo.csv
+#   --weights path/to/model.pt   your own detector (default: YOLO-World, prompted for rocks)
+rviz2 -d config/mapping.rviz --ros-args -p use_sim_time:=true
 ```
 
-**Re-paste the `<size>` line it prints into both heightmap blocks in `worlds/cac_arena.sdf`
-every time you change the seed.** Gazebo normalises heightmap greyscale by the image's
-brightest pixel rather than by 255, so the correct Z depends on the terrain's own peak, and the
-peak changes with the seed. Getting this wrong buries the rover below grade at spawn — it cost
-weeks once already.
+RViz shows the RTAB-Map grid, the tilted lidar points, the robot, YOLO's obstacles and its
+annotated camera image.
 
-### Gazebo CLI, post-port
+**Generating YOLO training images.** Use a second simulator in its own Gazebo partition and ROS
+domain, so it cannot interfere with a running mission:
 
-The CLI is `gz`, not `ign`. If you are reading an older note or a StackOverflow answer:
+```bash
+export GZ_PARTITION=yolo ROS_DOMAIN_ID=45
+gz sim -s -r ~/cac_ws/install/cac_sim/share/cac_sim/worlds/competition.sdf &
+ros2 run ros_gz_bridge parameter_bridge /clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock &
+ros2 run ros_gz_image image_bridge /datacam/image /datacam/depth_image &
+python3 scripts/spawn_cubes.py --at 3.2 -1.4 --cols 5 --rows 3 --benches 3 --yaw -1.5708 --pad 2.2 -1.4 3.4 1.6
+python3 scripts/yolo_dataset.py --out ~/cac_ws/yolo_data --n 700 --extra 30
+# then, for example:
+~/cac_ws/yolo_venv/bin/yolo detect train data=~/cac_ws/yolo_data/data.yaml model=yolov8n.pt epochs=50
+```
 
-| Fortress | Harmonic |
-|---|---|
-| `ign gazebo` | `gz sim` |
-| `ign topic` / `ign service` / `ign sdf` | `gz topic` / `gz service` / `gz sdf` |
-| `IGN_GAZEBO_RESOURCE_PATH` | `GZ_SIM_RESOURCE_PATH` |
-| `IGN_PARTITION` | `GZ_PARTITION` |
-| `ignition-gazebo-*-system` | `gz-sim-*-system` |
-| `ignition::gazebo::systems::*` | `gz::sim::systems::*` |
-| `ignition.msgs.*` (bridge) | `gz.msgs.*` |
-
----
-
-## What sim will and will not tell you
-
-Sim validates **logic**, not **thresholds**.
-
-Gazebo renders clean, noise-free, perfectly lit images. Feature counts here will be far more
-optimistic than anything the D455 gives you on real dry tilled sand, and the wheel odometry is
-far better than sand slip will allow. Every numeric threshold in `rtabmap.launch.py` is a
-placeholder to be re-tuned on hardware.
-
-What sim genuinely buys you is the state machine: localise from the starting zone, cross the
-obstacle field, detect and avoid boulders and craters, reach the excavation zone, return.
-Getting that sequencing correct without a physical rover is worth several weeks.
-
-**Two measurement rules, learned expensively.** Both are non-negotiable when you evaluate
-anything here.
-
-1. **Never trust `/odom` to tell you whether the rover moved.** It integrates commanded wheel
-   rotation, so a stuck rover with freely spinning wheels reports metres of phantom travel.
-   Use `/ground_truth/pose` (50 Hz, published by the `PosePublisher` in `rover.urdf.xacro`).
-   Never let the autonomy stack subscribe to it — it does not exist at competition.
-2. **Probe spheres are the fastest way to map collision geometry.** Spawn small spheres at known
-   (x, y) via `/world/cac_arena/create` and read where they rest: falling forever means no
-   collision there, and rest height minus the radius is the collision surface. Size the probe
-   *well under* the relief you are measuring — a 0.1 m sphere bridges the mouth of these craters
-   and reads back flat grade, which once produced a completely spurious result. Use 2 cm probes
-   for crater-scale features.
+**Stopping:** Ctrl-C each terminal. If Gazebo outlives its launch, kill it by its exact process
+ID. `pkill -f` is unreliable here and can match your own shell.
 
 ---
 
-## Where this actually stands
+## Repository layout
 
-Measured on Jazzy + Harmonic after the traction fix.
+```
+urdf/rover.urdf.xacro        the rover: frame, hopper + gate, loader arm, RealSense, tilted RPLidar, IMU
+worlds/competition.sdf       rulebook arena replica (generated by scripts/gen_competition.py)
+worlds/cac_arena.sdf         earlier general arena with the ArUco marker route
+launch/sim.launch.py         Gazebo, robot spawn, ROS <-> Gazebo bridges
+launch/rtabmap.launch.py     EKF + RTAB-Map (+ rtabmap_viz)
+launch/marker_nav.launch.py  ArUco marker detection and route following (cac_arena world)
+config/mapping.rviz          RViz view: map, lidar, robot, YOLO
+config/route.yaml            marker route for cac_arena
+models/                      terrain heightmaps, ArUco markers, sand pile
 
-| Capability | Status |
-|---|---|
-| Rover spawns level and drives | ✅ 96-98% of commanded straight-line speed |
-| Turn in place | ✅ 95-99% of commanded yaw rate (was 20% pre-fix) |
-| Camera intrinsics | ✅ `fx=fy=446.998, cx=424, cy=240`, fit over 145k cloud pixels to 0.000% error |
-| Ground truth | ✅ `/ground_truth/pose` at 50 Hz |
-| ArUco detection + A → B → C route | ✅ completes end-to-end; errors 0.19 / 0.25 / 0.03 m |
-| RTAB-Map full coverage tour | ✅ 18/18 waypoints, 122 s sim time, no freezes, 322-node graph |
-| Map metric accuracy | ❌ ~47-53% of mapped area inside the arena; boulders offset 0.5-1 m |
-| Loop closure | ❌ 0 accepted during a tour |
-| Crater detection / avoidance | ❌ not built — and not currently testable, see below |
-| Excavation, transport, berm building | ❌ entirely absent |
-
----
-
-## Known gaps, roughly in priority order
-
-**Craters are the hard problem and this package does not solve them — and right now it cannot
-even pose the question.** Two separate things are wrong, and they must be fixed in this order.
-
-*First, the craters are not solid.* Flat grade is correct to 2 mm, but the crater bowls are
-missing from the collision heightfield: a 2 cm probe dropped at the centre of the crater at
-(3.54, 4.16) rests at 0.355 where the heightmap image says 0.106, and probes dropped into the
-other two roll straight out. Suspected cause is that the collision heightfield is built at a
-much coarser vertex spacing than the 513x513 image (57 px/m), so a 0.41-0.45 m crater falls
-between collision samples while grade is preserved. Unconfirmed. Until this is fixed, the rover
-physically cannot fall into a crater, so no avoidance logic can be validated here.
-
-*Second, even with solid craters, a crater is a negative obstacle.* RTAB-Map's occupancy grid
-marks cells free, occupied or unknown based on where surfaces are, and a hole produces *no
-return* rather than an obstacle. Nav2 will happily plan straight through one, and each crater
-contact costs 20 points. You need a custom costmap layer that projects the depth cloud, fits a
-local ground plane, and marks cells where the measured surface sits more than some threshold
-*below* the expected plane. `Grid/MinGroundHeight` in the launch file is a blunt first
-approximation, not a solution. This is the single highest-value thing to build next, and it is
-the piece a downward-tilted camera exists to serve, which is why `cam_pitch` is a parameter you
-should sweep.
-
-**Loop closure fails on sand, and this is the reason the map is wrong.** RTAB-Map's place
-recognition works — it proposes closures on deliberately retraced legs. Visual verification then
-rejects them: thirty descriptor matches yielding *zero* geometric inliers against
-`Vis/MinInliers: 12` is the sand-on-sand signature. A second rejection mode also appeared: three
-candidates passed visual verification and were killed by the graph consistency check
-(`RGBD/OptimizeMaxError: 3.0`, error ratios 3.5-4.9), because RTAB-Map reads odometry from TF —
-which carries no covariance — and so stamps every neighbour link with a fixed
-`odom_tf_linear_variance` of 0.001, i.e. a claimed 3.16 cm certainty on links that are really
-11-16 cm off. **Nothing in the SLAM pipeline needs changing**; this is an input-quality problem.
-`rtabmap.launch.py` now exposes an `odom_linear_variance` launch argument (default unchanged at
-0.001) to A/B that gate. That A/B has **no valid run yet** — it is the top open task.
-
-**Sand-slip odometry is not modelled, and the error is not where you would guess.** Gazebo's
-contact model does not reproduce wheel sinkage on loose granular material, so real slip will be
-much worse. Do not tune your EKF covariances on sim numbers. That said, the sim's error
-structure is itself informative: measured per-0.5 s step against ground truth over 238 windows,
-the EKF is *not* over-confident on average (1.7 cm linear, 0.96° yaw), but it is heavy-tailed and
-the tail lives almost entirely in **arcs** — driving while turning — at 4.9 cm rms and 14.7 cm
-max, against 0.9 cm for straight and 2.1 cm for turn-in-place. Skid-steer slips sideways in arcs
-and wheel odometry cannot see it. That tail is exactly what killed the one real loop closure.
-
-**Wheel friction is anisotropic on purpose, and one setting is a trap.** The wheels use
-`fdir1` with `wheel_mu_long 0.9` rolling and `wheel_mu_lat 0.15` sideways. Isotropic 0.9 locks
-turn-in-place *completely* — wheelbase 0.72 m against track 0.74 m maximises the scrub a
-skid-steer turn depends on. A headless ground-truth-scored sweep found that **mu_lat 0.3 is not
-between 0.5 and 0.15**: it reproducibly stalls the creep test at ~46% and locked a turn outright.
-The sim is deterministic run to run, so this is a real non-monotonic failure mode, not noise.
-**Re-sweep if you change wheel mass, radius or mu.** Do not assume low friction is uniformly
-safe.
-
-Related and still open: total lockup has recurred once in four tours even at mu_lat 0.15, at
-(3.40, 1.78). Old and new freeze sites cluster near x ≈ 3.4 — (3.391, 2.306) and (3.40, 1.78) —
-so a terrain feature there is plausible. Not yet probed.
-
-**Marker detection is wired up, but not as SLAM landmarks.** `aruco_detector.py` publishes
-detections and TF, and `marker_mission.py` runs a SEARCH / APPROACH / ARRIVED state machine that
-servos on **tag bearing** rather than integrating `/odom` heading — deliberately, because wheel
-odometry over-reports yaw. What is *not* done is feeding those detections to RTAB-Map as
-landmark constraints. Given how feature-poor sand is and that loop closure is currently failing
-outright, this is the most promising route to absolute pose fixes and is close behind crater
-detection in priority.
-
-Known smaller bugs in that path: waypoint B lands 0.25-0.38 m off
-(likely off-axis approach, not investigated), numpy deprecation warnings at
-`aruco_detector.py:161-163`, one `TF_NAN_INPUT` for `aruco_4` at acquisition, and
-`marker_mission.py` raising `RCLError` on Ctrl-C because `stop()` publishes after context
-shutdown.
-
-There is also **no obstacle avoidance in the marker mission.** The straight-line clearance check
-in `gen_route_markers.py` is the only protection — re-run it after any layout change. It also
-checks route plates against the competition markers, because a route plate planted right behind
-a competition marker gets its border covered and is never detected. That bug cost a 45 s search
-timeout and an aborted run before the check existed.
-
-**Ground clearance is 5 cm against 36 cm obstacles.** `base_link` sits at `wheel_r` = 0.16 m with
-a 0.22 m thick body, so the chassis underside is 0.05 m off the ground, while boulders are
-0.18 m radius spheres, i.e. 0.36 m tall. The rover cannot climb them and will high-centre; it
-must route around, which needs steering logic it does not currently have. Worth revisiting body
-height or wheel radius before tuning any planner.
-
-**Wheel inertia is on the wrong axis (minor).** The wheel `<inertial>` blocks lack the
-`rpy="1.5708 0 0"` their `<collision>` and `<visual>` carry, so `izz` — the spin-axis value — is
-assigned to z while the wheels actually spin about y. About a 1.7x error on the spin axis. Not
-load-bearing today, but correct it before tuning the controller.
-
-**Excavation and berm building are entirely absent.** This package covers navigation only.
-Excavation, transport and deposition are separate subsystems.
+scripts/
+  arena_layout.py            the rulebook arena in code: zones, berm target, obstacles
+  gen_competition.py         builds worlds/competition.sdf + heightmap from arena_layout.py
+  gen_terrain.py             heightmap generator
+  competition_mission.py     the 2-cycle dig / carry / unload mission
+  loader_mission.py          loader primitives (lane holding, pivot-point steering, arm moves)
+  spawn_cubes.py             spawns the cube pile to dig
+  yolo_obstacles.py          YOLO on the RealSense, detections into the map
+  yolo_dataset.py            auto-labelled YOLO training images from the simulator
+  aruco_detector.py, marker_mission.py, gen_markers.py, gen_route_markers.py
+                             ArUco marker route on the cac_arena world
+  mapping_tour.py, map_snapshot.py, pose_sample.py, run_tour.sh
+                             mapping evaluation tools (coverage tour, map and pose scoring)
+  arm_control.py, arm_kinematics.py, sand_gripper.py, sand_score.py,
+  park_for_dig.py, spawn_sand.py, gen_sand.py
+                             LEGACY: the earlier 4-DOF backhoe arm and sphere sand. The current
+                             rover uses the 2-DOF loader, so these do not match the URDF
+```
 
 ---
 
-## One note connecting this to the machine vision course project
+## Known limitations
 
-The RTAB-Map base is genuinely shared between the two projects, which is why building it once is
-the right call.
+- **The mission uses simulator ground truth** for its own position and for the cube positions.
+  Replacing those with RTAB-Map's position and the map is the next step towards real autonomy.
+- **The position estimate is about 0.25 m off on average** (worst about 0.5 m), no better
+  than odometry alone. Everything in the map is shifted by that much. The heading is good (about
+  1 deg).
+- **Craters are not mapped** by either sensor yet.
+- **The hopper does not always empty fully.** The floor's low end is 0.10 m off the ground,
+  exactly one cube high, so cubes back up once the ground behind the gate is covered. The
+  stepped unload helps, but 0-8 cubes can stay aboard. Real sand will behave differently: it
+  will not slide down a bare 24 deg floor at all, so it needs a slick liner or vibration.
+- **Cubes are not sand.** Gazebo has no granular material, and 0.10 m cubes at 0.3 kg each stand
+  in for it. The volume score counts cubes, not sand density.
+- **The rover is 0.86 m wide across the wheels**, over the rulebook's 0.75 m limit. The sim
+  keeps that track because the traction tuning was done at it.
+- **YOLO in sim needs fine-tuned weights**, which this repo does not ship. See section 4.
 
-The breadcrumb dispenser is not shared, and cannot be. CAC rules bar marker placement on the
-arena floor, cap you at four markers placed during setup and removed afterwards, and
-specifically penalise the "breadcrumbs" approach with 50 points. So the dispenser stays in the
-course project and the sim, and comes off the rover before the competition.
+## License
 
-The direction that transfers cleanly is the opposite one: whatever you learn here about how
-visual SLAM degrades on feature-poor ground is exactly the evidence your patent application
-needs for why a drop-trigger is necessary in the first place. That evidence now exists and is
-quantified — see the loop-closure and arc-error numbers above.
+MIT
