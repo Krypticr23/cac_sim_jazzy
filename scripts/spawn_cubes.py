@@ -161,6 +161,10 @@ def main():
                          'pile centre too; give --pad as if yaw were 0.')
     ap.add_argument('--base-z', type=float, default=GRADE,
                     help='height the bottom layer rests on (test drops)')
+    ap.add_argument('--prefix', default='cube_',
+                    help='model name prefix; give a second heap its own (cube_b_, ...) or its cubes '
+                         'collide with the first heap\'s names. Keep it starting with cube_: the '
+                         'missions and scorers find cubes by that')
     ap.add_argument('--remove', action='store_true')
     args = ap.parse_args()
 
@@ -207,10 +211,10 @@ def main():
         n, (x, y, z) = n_xyz
         # One file per cube: the create service is handed a FILENAME and reads
         # it late, so a shared temp path races (spawn_sand.py, 2026-10-03).
-        path = os.path.join(tmpdir, f'cube_{n}.sdf')
+        path = os.path.join(tmpdir, f'{args.prefix}{n}.sdf')
         r, g, b = shade[n % 3]
         with open(path, 'w') as f:
-            f.write(CUBE.format(name=f'cube_{n}', x=x, y=y, z=z, yaw=args.yaw, s=args.size,
+            f.write(CUBE.format(name=f'{args.prefix}{n}', x=x, y=y, z=z, yaw=args.yaw, s=args.size,
                                 mass=args.mass, i=args.mass * args.size ** 2 / 6,
                                 r=r, g=g, b=b))
         return 'true' in call(args.world, 'create', 'gz.msgs.EntityFactory',
@@ -220,7 +224,7 @@ def main():
         ok = sum(ex.map(spawn, enumerate(cubes)))
     time.sleep(2.0)
     # The service answering true is not evidence the entity exists; read back.
-    have = {n for n in present_names(args.world) if n.startswith('cube_')}
+    have = {n for n in present_names(args.world) if n.startswith(args.prefix)}
     print(f'spawned {ok}/{len(cubes)}, confirmed in world: {len(have)}')
     if len(have) != len(cubes):
         raise SystemExit(1)

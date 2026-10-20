@@ -192,6 +192,9 @@ class RoverBridge(Node):
         o.pose.covariance[0] = o.pose.covariance[7] = 0.05
         o.pose.covariance[35] = 0.2
         o.twist.covariance[0], o.twist.covariance[35] = 0.02, 0.1
+        # vy: a skid steer does not move sideways (much). Nonzero, because the
+        # EKF fuses vy and a zero variance there is an infinitely sure measurement
+        o.twist.covariance[7] = 0.005
         for i in (14, 21, 28):
             o.pose.covariance[i] = o.twist.covariance[i] = 1e6
         self.odom_pub.publish(o)

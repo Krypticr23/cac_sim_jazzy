@@ -1,7 +1,8 @@
 # cac_sim
 
 A Gazebo simulation of a rover for the **Caterpillar Autonomy Challenge 2026**, built on
-**ROS 2 Jazzy + Gazebo Harmonic (Ubuntu 24.04)**.
+**ROS 2 Jazzy + Gazebo Harmonic (Ubuntu 24.04)**. The real-rover side (motor bridge, mapping,
+YOLO) also runs on **ROS 2 Humble on a Jetson Orin Nano**, see [below](#jetson-orin-nano).
 
 The rover drives out of the starting zone, crosses the obstacle field, digs material in the
 excavation zone, carries it in an onboard hopper, reverses onto the berm target and unloads it
@@ -24,6 +25,7 @@ as a backup.
 - [Install and build](#install-and-build)
 - [Running it](#running-it)
 - [Real rover: drive and map with the RPLidar](#real-rover-drive-and-map-with-the-rplidar)
+- [Jetson Orin Nano](#jetson-orin-nano)
 - [Repository layout](#repository-layout)
 - [Known limitations](#known-limitations)
 
@@ -71,13 +73,21 @@ south, so its rear gate already points at the berm. Each cycle it:
 3. reverses straight up the lane, stopping short of material already on the berm,
 4. opens the gate and creeps forward in 8 cm steps until the hopper is empty.
 
+One cycle's unload fills a 0.6 m wide strip of the 1.5 m target, about 31 cubes at most. So the
+second cycle reverses into a strip 0.45 m to the west (`--unload-strips 0,-0.45`). It shifts
+sideways during the 2.5 m reverse. East would pass 2 cm from a boulder.
+
 It turns only once, on the way in, because turning in place is this chassis's weakest move. It
 pivots about a point 0.30 m ahead of its origin, and the mission steers that point. Two cycles is
 the default. At the end it prints the volume in the target and the rulebook's
 volume-per-minute-per-kg score.
 
-Typical 2-cycle result: about 18-19 cubes carried per cycle and **26-32 cubes (0.10 m each)
-inside the berm target in about 2.9 sim-minutes**.
+Result: 18-29 cubes carried per cycle and **30-35 cubes (0.10 m each) inside the berm target in
+about 2.9 sim-minutes**. Run 14, with the two strips: 35 cubes, score 235.
+
+The drive in follows a curvature-limited path that runs past its end for the look-ahead. It
+arrives on the dig lane about 13 deg off heading under full load, and 5 deg in drive-only trials,
+where it used to be 23-36 deg off.
 
 ### 3. Mapping with the RealSense and the tilted lidar
 
@@ -99,7 +109,15 @@ Scored against the true boulder positions on the same recorded run:
 | RealSense only | 8 | 8 |
 | **Both (the default)** | **8** | **8** |
 
-The two bugs this fixed:
+Two loop-closure settings stop the map from jumping:
+- **No loop closures against the last 30 nodes** (`Mem/STMSize 30`, about 15 s). A closure
+  between nodes 11 apart once put two views 1.1 m apart at the same spot. The position error
+  jumped to 0.9 m and never came back.
+- **No proximity links** (`RGBD/ProximityBySpace false`). One matched the dig face across two
+  cycles, after the bucket had cut that face 0.46 m back. The worst error fell from 0.62 to
+  0.45 m.
+
+The two grid bugs this fixed:
 - **The rover's own bucket.** Folded up in travel pose, it sat just outside the box RTAB-Map uses
   to ignore the rover, and left a trail of false obstacles along the whole path.
 - **Height-based ground detection.** It turned the whole floor into obstacles whenever the
@@ -118,8 +136,12 @@ projected into each image and checked against the depth image, which correctly h
 that are half-buried, partly off-frame or hidden behind others. The cube pile is included so the
 model learns that cubes are not rocks. A 700-image set produced 10,513 rock boxes.
 
-**Not done yet:** fine-tuning a model on that set. On the real robot, use a model trained on
-real rock images; `--weights` accepts any YOLO model.
+A YOLOv8s fine-tuned on 967 of these images, with cube-heavy negatives, scores precision 0.98,
+recall 0.94 and mAP50 0.97 on 163 held-out images. In a full mission run it confirmed **8 of the
+8 boulders that come into view**, with one false alarm: the dig pile, at 3 sightings. Sightings
+are merged within 0.5 m, and an obstacle counts once it has 5. The weights are not in the repo.
+They are sim-only and will not transfer to real rocks: train the real model on real images.
+`--weights` accepts any YOLO model, including a TensorRT `.engine`.
 
 ### 5. Speed
 
@@ -137,7 +159,7 @@ pouring or driving.
 | OS | Ubuntu 24.04 |
 | ROS 2 | Jazzy |
 | Gazebo | Harmonic (gz-sim 8, the ROS-vendored packages) |
-| slam_toolbox, rplidar_ros | real rover only, see [below](#real-rover-drive-and-map-with-the-rplidar) |
+| slam_toolbox, rplidar_ros, realsense2_camera | real rover only, see [below](#real-rover-drive-and-map-with-the-rplidar) |
 | Python | 3.12 (system), numpy 1.26, OpenCV 4.6 |
 | GPU | Optional, but needed for usable camera and lidar rendering speed and for YOLO. Tested on an RTX 4050 |
 
@@ -261,9 +283,13 @@ ID. `pkill -f` is unreliable here and can match your own shell.
 
 ## Real rover: drive and map with the RPLidar
 
-Basic bring-up for the physical rover: drive it by keyboard and build a 2D map
-with the RPLidar. This is separate from the simulation and does not use the
-RealSense or YOLO yet.
+Bring-up for the physical rover: drive it by keyboard and build a map. `rover_real.launch.py`
+has two mapping modes:
+
+- `mapping:=slam_toolbox` (default): level RPLidar into 2D slam_toolbox, for first bring-up.
+- `mapping:=rtabmap`: **the competition setup the sim runs.** RealSense plus the 17 deg tilted
+  RPLidar into RTAB-Map, with a wheel+gyro EKF (the gyro is the RealSense IMU's) and optional
+  YOLO. See [Jetson Orin Nano](#jetson-orin-nano).
 
 ```
  keyboard / nav  --/cmd_vel-->  rover_bridge.py  --USB serial-->  Arduino (rover_base.ino)  -->  motor driver
@@ -290,15 +316,19 @@ Serial protocol, 115200 baud, ASCII lines:
 
 **2. Packages** (on the rover's computer):
 
+On a Jetson, `scripts/jetson_setup.sh` installs all of this. Otherwise, with `jazzy` or `humble`:
+
 ```bash
-sudo apt install ros-jazzy-rplidar-ros ros-jazzy-slam-toolbox ros-jazzy-teleop-twist-keyboard \
-                 ros-jazzy-nav2-map-server python3-serial
+sudo apt install ros-$ROS_DISTRO-rplidar-ros ros-$ROS_DISTRO-slam-toolbox ros-$ROS_DISTRO-teleop-twist-keyboard \
+                 ros-$ROS_DISTRO-nav2-map-server ros-$ROS_DISTRO-realsense2-camera ros-$ROS_DISTRO-rtabmap-ros \
+                 ros-$ROS_DISTRO-robot-localization python3-serial
 sudo usermod -aG dialout $USER     # serial port access; log out and back in
 ```
 
-**3. Mount the RPLidar level** for this. slam_toolbox is 2D, so the scan
-must be horizontal. The 17 deg tilt used in the sim is for the
-RTAB-Map terrain-profiling setup, not for this.
+**3. Mount the RPLidar** to match the mode. slam_toolbox is 2D, so its scan must be level
+(`lidar_tilt_deg` defaults to 0). `mapping:=rtabmap` expects the sim's mount, on the mast top at
+0.90 m pitched 17 deg down (default 17). Set `lidar_tilt_deg` to the real angle either way,
+because the map is built through it.
 
 **4. Run** (find the ports with `ls /dev/ttyUSB* /dev/ttyACM*`):
 
@@ -326,8 +356,72 @@ hardware. Commanded motion and published odometry agreed to the millimetre and
 
 **The wall rule still applies.** A level 2D scan in the arena sees mostly the
 walls, and the rules forbid mapping or navigating on them in competition. Use
-this map for bring-up and testing. For competition, use the RealSense + tilted
-RPLidar setup described above.
+the slam_toolbox map for bring-up and testing. For competition use `mapping:=rtabmap`, and set
+`lidar_range_max` once the value is agreed with the judges.
+
+---
+
+## Jetson Orin Nano
+
+The rover computer. JetPack 6 is Ubuntu 22.04, so it runs **ROS 2 Humble**. Nothing on the
+rover side needs Jazzy, and nothing needs Gazebo.
+
+**Setup, once:**
+
+```bash
+git clone <this repo> ~/cac_sim
+bash ~/cac_sim/scripts/jetson_setup.sh          # ROS packages, udev (/dev/rplidar), build, power mode
+bash ~/cac_sim/scripts/jetson_setup.sh --yolo   # also the YOLO venv; then follow what it prints
+```
+
+The YOLO step ends with two things to do by hand, because the versions change with each
+JetPack:
+1. Install NVIDIA's CUDA PyTorch wheel; see the Ultralytics "NVIDIA Jetson" guide.
+2. Build a **TensorRT engine on the Jetson itself**. An engine only runs on the GPU and TensorRT
+   version it was built with, so never copy one over from a PC:
+   `yolo export model=best.pt format=engine half=True imgsz=640 device=0`.
+
+**Run** (leave RViz off on the Jetson; run it from a laptop on the same `ROS_DOMAIN_ID`):
+
+```bash
+ros2 launch cac_sim rover_real.launch.py mapping:=rtabmap lidar_port:=/dev/rplidar \
+    yolo:=true yolo_weights:=~/cac_ws/yolo_models/best.engine
+#   profile:=pc        full RTAB-Map settings instead of the Jetson ones
+#   yolo_rate:=8       max YOLO frames/s (default 8)
+#   lidar_range_max:=  the wall rule cap, m
+```
+
+**What `profile:=jetson` changes** (`JETSON_PARAMS` in `launch/rtabmap.launch.py`; it is the
+default in `rover_real.launch.py`):
+- map nodes at 1 Hz instead of 2 (`Mem/STMSize` 15 keeps the same 15 s window);
+- 300 loop-closure features instead of 500, and 600 registration features instead of 1000.
+
+The camera runs at 640x480 at 15 Hz, with aligned depth and its IMU. The driver's own point cloud
+is off, and YOLO is capped at 8 frames/s.
+
+Checked by rebuilding run 14's database at each setting (`rtabmap-reprocess`, with `-skip 1` for
+1 Hz) and scoring against truth:
+
+| run 14 | map nodes | position error, mean / max | boulders in grid | false cells | CPU time | peak RAM |
+|---|---|---|---|---|---|---|
+| PC settings | 142 | 0.25 / 0.40 m | 8/9 | 155 | 73 s | 0.84 GB |
+| **Jetson settings** | **80** | **0.25 / 0.40 m** | **8/9** | **62** | **43 s** | **0.63 GB** |
+
+The run lasted about 4.5 minutes, so the Jetson settings use about 0.16 of one core on this
+PC's Ryzen 7 7840HS. The Orin Nano's cores are several times slower, but that still leaves
+most of its six cores free. Most of the false cells, under either setting, are the edge of
+the cube pile, which the scorer does not count as a real object.
+
+**Tested on Humble, not on a Jetson yet.** In a `ros:humble` container, with a simulated motor
+board on a virtual serial port and stand-in camera, IMU and lidar topics:
+- the package builds and every script compiles under Python 3.10;
+- all RTAB-Map parameters are known to Humble's RTAB-Map;
+- the `mapping:=rtabmap` launch comes up with `/odom` at 20 Hz, the EKF at 50 Hz and map
+  updates at 0.94 Hz, and publishes `map -> base_footprint`.
+
+Without hardware, the lidar driver exits and the RealSense driver waits for a camera. Still to
+check on the real board: frame rates with the real camera, the TensorRT engine, and
+`tegrastats` under load.
 
 ---
 
@@ -340,7 +434,8 @@ worlds/cac_arena.sdf         earlier general arena with the ArUco marker route
 launch/sim.launch.py         Gazebo, robot spawn, ROS <-> Gazebo bridges
 launch/rtabmap.launch.py     EKF + RTAB-Map (+ rtabmap_viz)
 launch/marker_nav.launch.py  ArUco marker detection and route following (cac_arena world)
-launch/rover_real.launch.py  REAL rover: RPLidar driver + rover_bridge + slam_toolbox (+ RViz)
+launch/rover_real.launch.py  REAL rover: RPLidar + rover_bridge + slam_toolbox, or RealSense +
+                             RTAB-Map (+ YOLO, RViz); Jetson settings by default
 config/slam_toolbox_rover.yaml, config/rover_real.rviz   for rover_real.launch.py
 firmware/rover_base/         Arduino motor + encoder firmware for rover_bridge.py
 config/mapping.rviz          RViz view: map, lidar, robot, YOLO
@@ -355,6 +450,7 @@ scripts/
   loader_mission.py          loader primitives (lane holding, pivot-point steering, arm moves)
   spawn_cubes.py             spawns the cube pile to dig
   rover_bridge.py            REAL rover: /cmd_vel <-> motor controller over serial, /odom
+  jetson_setup.sh            REAL rover: one-time Jetson Orin Nano setup (ROS Humble packages, udev, YOLO venv)
   yolo_obstacles.py          YOLO on the RealSense, detections into the map
   yolo_dataset.py            auto-labelled YOLO training images from the simulator
   aruco_detector.py, marker_mission.py, gen_markers.py, gen_route_markers.py
@@ -373,7 +469,7 @@ scripts/
 
 - **The mission uses simulator ground truth** for its own position and for the cube positions.
   Replacing those with RTAB-Map's position and the map is the next step towards real autonomy.
-- **The position estimate is about 0.25 m off on average** (worst about 0.5 m), no better
+- **The position estimate is about 0.25 m off on average** (worst about 0.45 m), no better
   than odometry alone. Everything in the map is shifted by that much. The heading is good (about
   1 deg).
 - **Craters are not mapped** by either sensor yet.
@@ -386,6 +482,8 @@ scripts/
 - **The rover is 0.86 m wide across the wheels**, over the rulebook's 0.75 m limit. The sim
   keeps that track because the traction tuning was done at it.
 - **YOLO in sim needs fine-tuned weights**, which this repo does not ship. See section 4.
+- **Nothing has run on a real Jetson or real sensors yet.** The real-rover launch is tested on
+  Humble with simulated hardware only. See [Jetson Orin Nano](#jetson-orin-nano).
 
 ## License
 

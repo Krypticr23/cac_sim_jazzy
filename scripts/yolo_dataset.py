@@ -140,6 +140,9 @@ def main():
                     help='seed of the extra boulders; rerunning with the same one re-derives the boulders '
                          'already in the world (spawning them again just fails), so labels stay complete')
     ap.add_argument('--seed', type=int, default=1, help='viewpoint seed; also names the images')
+    ap.add_argument('--cube-frac', type=float, default=0.0,
+                    help='share of views aimed at sand cubes (hard negatives: the trained model '
+                         'took the dig pile for rocks, 2026-10-20)')
     args = ap.parse_args()
     rng = np.random.default_rng(args.seed)
     prng = random.Random(args.extra_seed)
@@ -155,6 +158,9 @@ def main():
         spawn(f'boulder_{100 + i}', sdf)       # fails harmlessly if already there
         boulders += boulders_from(sdf)
     spawn('data_cam', CAM_SDF)
+    import loader_mission
+    cube_xy = [c[:2] for c in loader_mission.read_world(WORLD)[1].values()]
+    print(f'{len(cube_xy)} cubes to aim at', flush=True)
     print(f'{len(boulders)} boulders in the world', flush=True)
 
     for split in ('train', 'val'):
@@ -165,7 +171,13 @@ def main():
     node = Grabber()
     n_boxes = n_empty = 0
     for k in range(args.n):
-        if rng.random() < 0.8:
+        u = rng.random()
+        if u < args.cube_frac and cube_xy:
+            cx_, cy_ = cube_xy[rng.integers(len(cube_xy))]
+            d, b = rng.uniform(0.8, 4.5), rng.uniform(-math.pi, math.pi)
+            x, y = cx_ + d * math.cos(b), cy_ + d * math.sin(b)
+            yaw = math.atan2(cy_ - y, cx_ - x) + rng.uniform(-0.5, 0.5)
+        elif u < args.cube_frac + 0.8 * (1 - args.cube_frac):
             _, c, _ = boulders[rng.integers(len(boulders))]
             d, b = rng.uniform(0.7, 5.0), rng.uniform(-math.pi, math.pi)
             x, y = c[0] + d * math.cos(b), c[1] + d * math.sin(b)

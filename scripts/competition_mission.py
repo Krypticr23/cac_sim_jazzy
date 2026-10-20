@@ -103,22 +103,38 @@ class CompetitionLoader(L.Loader):
                 x, y = to_work(t.x, t.y)
                 self.pose = (x, y, wrap(L.yaw_of(tr.transform.rotation) - DIG_HEADING))
 
-    def follow(self, pts, v=0.20, look=0.45, tol=0.10, timeout=400):
+    def follow(self, pts, v=0.20, look=0.45, wmax=0.8, tol=0.10, timeout=400):
         """Pure pursuit of the PIVOT point along a polyline (work frame).
         Rotates in place only if the path is more than ~70 deg off the nose,
-        which with a sensible route happens only at the start."""
+        which with a sensible route happens only at the start.
+
+        Speed is cut so the turn rate pure pursuit asks for never exceeds
+        wmax. Clamping the turn rate at full speed instead (as before
+        2026-10-20) let the rover run wide, then over-correct: the turn onto the
+        dig lane swung to -124 deg against -90, and those swings are where the
+        skid-steer wheels slide sideways -- all of the run's odometry error
+        (0.3 -> 0.6 m) was built in them, none on the straights."""
         dense = [pts[0]]
         for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
             n = max(1, int(math.hypot(x1 - x0, y1 - y0) / 0.05))
             dense += [(x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n) for k in range(1, n + 1)]
+        # Carry the last segment on past the end, for the look-ahead only.
+        # Without it the target collapses onto the end point, the rover aims
+        # at a POINT instead of along the lane, and alpha grows as it closes:
+        # every run arrived 23-36 deg off heading. It stops when the pivot
+        # passes the end ALONG the last segment, not when it is near it.
+        (x0, y0), (ex, ey) = pts[-2], pts[-1]
+        L_last = max(math.hypot(ex - x0, ey - y0), 1e-6)
+        ux, uy = (ex - x0) / L_last, (ey - y0) / L_last
+        n_real = len(dense)
+        dense += [(ex + ux * 0.05 * k, ey + uy * 0.05 * k) for k in range(1, int(look / 0.05) + 3)]
         idx = 0
         t0 = self.now()
         while self.now() - t0 < timeout:
             px, py, th = self.pivot()
             win = range(idx, min(len(dense), idx + 40))
             idx = min(win, key=lambda i: math.hypot(dense[i][0] - px, dense[i][1] - py))
-            ex, ey = dense[-1]
-            if idx >= len(dense) - 3 and math.hypot(ex - px, ey - py) < tol:
+            if idx >= n_real - 3 and (px - ex) * ux + (py - ey) * uy > -tol:
                 break
             j = idx
             while j < len(dense) - 1 and math.hypot(dense[j][0] - px, dense[j][1] - py) < look:
@@ -129,8 +145,12 @@ class CompetitionLoader(L.Loader):
                 self.drive(0, clamp(1.5 * alpha, -0.9, 0.9))
             else:
                 ld = max(math.hypot(tx - px, ty - py), 0.15)
+                k = 2 * math.sin(alpha) / ld                  # path curvature, 1/m
                 vc = v * max(math.cos(alpha), 0.35)
-                self.drive(vc, clamp(vc * 2 * math.sin(alpha) / ld, -0.8, 0.8))
+                if abs(k) > 1e-6:
+                    vc = min(vc, wmax / abs(k))
+                vc = max(vc, 0.04)
+                self.drive(vc, clamp(vc * k, -wmax, wmax))
             time.sleep(0.02)
         self.stop()
 
@@ -158,12 +178,13 @@ def near_face(cubes, rover, lane, half_w=0.22):
     return (min(xs) - 0.05) if xs else None
 
 
-def berm_near_edge(rover, cubes):
-    """Work-x of the berm pile cube nearest the rover (largest work-x: the rover
-    approaches from +x), or None while the berm is empty."""
+def berm_near_edge(rover, cubes, strip, half_w=0.40):
+    """Work-x of the berm cube nearest the rover (largest work-x: the rover
+    approaches from +x) IN THIS UNLOAD STRIP (work y = strip), or None while
+    the strip is empty."""
     xs = [c[0] for c in cubes.values()
           if A.inside(A.BERM_TARGET, *work_to_arena(c[0], c[1]), margin=-0.4)
-          and not L.on_rover(rover, c)]
+          and abs(c[1] - strip) < half_w and not L.on_rover(rover, c)]
     return max(xs) if xs else None
 
 
@@ -177,14 +198,16 @@ def unload(node, lane, x_limit):
     while True:
         rover, cubes = read_world_work()
         left = sum(L.in_hopper(rover, c) for c in cubes.values())
-        if (left == 0 or node.pose[0] - x0 >= UNLOAD_SPREAD
-                or node.pose[0] - L.FRAME_X + UNLOAD_STEP > x_limit):
+        why = ('empty' if left == 0 else 'spread limit' if node.pose[0] - x0 >= UNLOAD_SPREAD
+               else 'target edge' if node.pose[0] - L.FRAME_X + UNLOAD_STEP > x_limit else None)
+        if why:
             break
         x_next = node.pose[0] + UNLOAD_STEP
         node.straight(0.08, lane, lambda p: p[0] >= x_next, timeout=5)
         node.sleep(1.0)
     node.gate = 0.0
     node.sleep(1.5)
+    node.get_logger().info(f'unload stopped: {why}, crept {node.pose[0] - x0:.2f} m, {left} still aboard')
     return left
 
 
@@ -215,6 +238,17 @@ def main():
     ap.add_argument('--cube', type=float, default=0.10)
     ap.add_argument('--push', type=float, default=0.03)
     ap.add_argument('--floor-depth', type=float, default=0.012)
+    ap.add_argument('--travel-v', type=float, default=0.20, help='travel speed, m/s')
+    ap.add_argument('--travel-look', type=float, default=0.45, help='pure pursuit look-ahead, m')
+    ap.add_argument('--travel-wmax', type=float, default=0.8, help='travel turn-rate cap, rad/s')
+    ap.add_argument('--arc-r', type=float, default=ARC_R, help='radius of the turn onto the lane, m')
+    ap.add_argument('--run-in', type=float, default=0.5, help='straight track down the lane after the arc, m')
+    ap.add_argument('--travel-only', action='store_true', help='stop after the travel (tuning runs)')
+    ap.add_argument('--unload-strips', default='0,-0.45',
+                    help="arena-x offset from the dig lane of each cycle's unload strip; the last one "
+                         'repeats. One strip holds ~31 cubes (runs 9-13: 30-32; cycle 2 stopped at the '
+                         'target edge with 11 aboard); the target is 1.5 m wide, the gate 0.6. West, '
+                         'because east of the lane the rover would pass 2 cm from the boulder at (8.75, 2.45)')
     ap.add_argument('--skip-travel', action='store_true',
                     help='start from wherever the rover is, already on the lane')
     args = ap.parse_args()
@@ -233,7 +267,10 @@ def main():
 
     lane = arena_to_work(args.lane, 0.0)[1]          # work y of the lane
     x_unload = arena_to_work(args.lane, A.BERM_CENTRE[1] - UNLOAD_BACK)[0]
-    x_berm_near = arena_to_work(args.lane, A.BERM_TARGET[2])[0] - 0.05
+    # The rear edge may run 0.08 m PAST the target's near edge: cubes leave the
+    # lip and land 0.13 m+ behind it (run 12: all 31 inside, nearest 0.18 m
+    # in from the edge with the old -0.05 m margin).
+    x_berm_near = arena_to_work(args.lane, A.BERM_TARGET[2])[0] + 0.08
     q_dig = math.asin((L.LIFT_H - (L.BKT_H - args.floor_depth)) / L.ARM_LEN)
     reach = L.LIFT_X + L.ARM_LEN * math.cos(q_dig)
     ax, ay = work_to_arena(*node.pose[:2])
@@ -245,22 +282,31 @@ def main():
     if not args.skip_travel:
         lx = args.lane
         cy = A.BERM_CENTRE[1] - 0.75 - L.PIVOT_X   # arc end, pivot y (route tuned for this)
+        R = args.arc_r
         route = [(2.6, 1.5), (3.3, 3.2), (3.9, 3.35), (5.2, 3.35),
-                 (lx - ARC_R - 0.5, cy + ARC_R)]
-        route += [(lx - ARC_R + ARC_R * math.sin(a), cy + ARC_R * math.cos(a))
+                 (lx - R - 0.5, cy + R)]
+        route += [(lx - R + R * math.sin(a), cy + R * math.cos(a))
                   for a in [k * math.pi / 2 / 12 for k in range(13)]]
         # Run on down the lane past the arc. Pure pursuit cuts the arc and
         # finishes it late: ending AT the arc's end left the rover 10-34 deg off
         # heading and 0.12-0.24 m off the lane (2026-10-16, two runs), with no
         # room left to straighten. 0.5 m of straight track takes that out, and
         # the cycle then backs up the lane, lane-holding, to its approach point.
-        route += [(lx, cy - 0.5)]
+        route += [(lx, cy - args.run_in)]
         t0 = node.now()
-        node.follow([arena_to_work(*p) for p in route])
+        node.follow([arena_to_work(*p) for p in route], v=args.travel_v,
+                    look=args.travel_look, wmax=args.travel_wmax)
         ax, ay = work_to_arena(*node.pose[:2])
         log(f'travel done in {node.now() - t0:.0f} s sim: arena ({ax:.2f}, {ay:.2f}) '
             f'[{A.zone_of(ax, ay)}], heading error {math.degrees(node.pose[2]):+.1f} deg, '
             f'lane error {node.pose[1] - lane:+.3f} m')
+    if args.travel_only:
+        node.stop()
+        ex.shutdown()
+        spinner.join(timeout=2.0)
+        node.destroy_node()
+        rclpy.try_shutdown()
+        return
 
     # ---------------------------------------------------------------- cycles
     results = []
@@ -304,10 +350,12 @@ def main():
         aboard = sum(L.in_hopper(rover, c) for c in cubes.values())
         # carry: reverse straight up the lane onto the berm target
         node.arm_to(L.TRAVEL_Q, L.CARRY_P, 2.5)
-        edge = berm_near_edge(*read_world_work())
+        offs = [float(v) for v in args.unload_strips.split(',')]
+        strip = lane + offs[min(k, len(offs) - 1)]     # arena x -> work y, same sign
+        edge = berm_near_edge(*read_world_work(), strip)
         x_stop = x_unload if edge is None else max(x_unload, edge + PILE_GAP + L.FRAME_X)
-        node.straight(-0.15, lane, lambda p: p[0] <= x_stop, timeout=60)
-        unload(node, lane, x_berm_near)
+        node.straight(-0.15, strip, lambda p: p[0] <= x_stop, timeout=60)
+        unload(node, strip, x_berm_near)
         rover, cubes = read_world_work()
         left = sum(L.in_hopper(rover, c) for c in cubes.values())
         n, vol = berm_score(rover, cubes, args.cube)

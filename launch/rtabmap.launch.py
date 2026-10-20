@@ -61,6 +61,8 @@ anchoring absolute pose whenever they are in view.
     ros2 topic hz /odom_visual                      # ...or this one in visual mode
 """
 
+import os
+
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
@@ -77,18 +79,21 @@ COMMON = {
     # 10 Hz against the camera's 15, so a matching cloud can be up to 50 ms
     # away and at 0.02 most frames would find no partner.
     'approx_sync_max_interval': 0.05,
-    'use_sim_time': True,
     'qos_image': 2,
     'qos_camera_info': 2,
     'qos_imu': 2,
 }
 
-REMAPPINGS = [
-    ('rgb/image', '/rgbd/image'),
-    ('depth/image', '/rgbd/depth_image'),
-    ('rgb/camera_info', '/rgbd/camera_info'),
-    ('imu', '/imu'),
-]
+# Sim topic names; the real rover passes the RealSense ones (rover_real.launch.py).
+TOPIC_DEFAULTS = {
+    'rgb_topic': '/rgbd/image',
+    'depth_topic': '/rgbd/depth_image',
+    'camera_info_topic': '/rgbd/camera_info',
+    'imu_topic': '/imu',
+    'wheel_odom_topic': '/odom',
+    'scan_cloud_topic': '/lidar/points',
+    'scan_topic': '/scan',
+}
 
 # RTAB-Map core parameters, tuned for a small sandy arena with sparse geometry.
 RTABMAP_PARAMS = {
@@ -106,7 +111,12 @@ RTABMAP_PARAMS = {
     # Keep the acceptance bar high.
     'RGBD/LoopClosureReextractFeatures': 'true',
     'RGBD/OptimizeFromGraphEnd': 'false',
-    'RGBD/ProximityBySpace': 'true',
+    # OFF. A proximity link matched the dig face across two cycles, but the
+    # bucket had cut that face 0.46 m back in between: the link said 0.11 m,
+    # truth 0.90 m, and the pose spiked to 0.82 m error (runs 10 and 11, both
+    # mid-dig). Reprocessed runs 10/11 without it: worst graph error 0.39/0.62
+    # -> 0.39/0.45 m, mean unchanged (~0.24 m). Appearance loop closure stays.
+    'RGBD/ProximityBySpace': 'false',
     'RGBD/AngularUpdate': '0.05',
     'RGBD/LinearUpdate': '0.05',
     'Rtabmap/LoopThr': '0.15',
@@ -187,6 +197,19 @@ VIS_ODOM_PARAMS = {
     'Reg/Force3DoF': 'true',
 }
 
+# profile:=jetson, on top of everything above, for a Jetson Orin Nano (6x A78AE,
+# 8 GB shared with the GPU, which YOLO is also using). Checked 2026-10-20 by
+# reprocessing run 14's database at these settings (rtabmap-reprocess -skip 1
+# for the 1 Hz rate) and scoring against truth -- see README, "Jetson Orin Nano".
+JETSON_PARAMS = {
+    'Rtabmap/DetectionRate': '1.0',   # map nodes at 1 Hz, not 2: half the work
+    # STMSize is counted in nodes: 15 at 1 Hz is the same ~15 s window as 30 at 2 Hz
+    'Mem/STMSize': '15',
+    'Kp/MaxFeatures': '300',          # loop-closure words per image (default 500)
+    'Vis/MaxFeatures': '600',         # registration features (default 1000)
+    'Grid/DepthDecimation': '4',      # (the default; stated because it matters)
+}
+
 
 def launch_setup(context):
     odom_source = LaunchConfiguration('odom_source').perform(context)
@@ -196,6 +219,18 @@ def launch_setup(context):
     use_viz = LaunchConfiguration('viz').perform(context).lower() == 'true'
     use_lidar = LaunchConfiguration('lidar').perform(context).lower() == 'true'
     range_max = LaunchConfiguration('lidar_range_max').perform(context)
+    db_path = os.path.expanduser(LaunchConfiguration('database_path').perform(context))
+    sim_time = LaunchConfiguration('use_sim_time').perform(context).lower() == 'true'
+    profile = LaunchConfiguration('profile').perform(context)
+    if profile not in ('pc', 'jetson'):
+        raise RuntimeError(f"profile must be pc or jetson, not '{profile}'")
+    lidar_input = LaunchConfiguration('lidar_input').perform(context)
+    if lidar_input not in ('cloud', 'scan'):
+        raise RuntimeError(f"lidar_input must be cloud or scan, not '{lidar_input}'")
+    t = {k: LaunchConfiguration(k).perform(context) for k in TOPIC_DEFAULTS}
+    remaps = [('rgb/image', t['rgb_topic']), ('depth/image', t['depth_topic']),
+              ('rgb/camera_info', t['camera_info_topic']), ('imu', t['imu_topic'])]
+    common = {**COMMON, 'use_sim_time': sim_time}
     if odom_source == 'icp' and not use_lidar:
         raise RuntimeError('odom_source:=icp needs lidar:=true')
 
@@ -207,13 +242,22 @@ def launch_setup(context):
     odom_topic = {'wheel': '/odometry/filtered', 'visual': '/odom_visual',
                   'icp': '/odom_icp'}[odom_source]
 
-    slam_params = {**COMMON, **RTABMAP_PARAMS}
-    remaps = list(REMAPPINGS)
+    slam_params = {**common, **RTABMAP_PARAMS}
     if use_lidar:
         slam_params.update(LIDAR_PARAMS)
         slam_params['Icp/RangeMax'] = range_max
         slam_params['Grid/RangeMax'] = range_max if float(range_max) > 0 else RTABMAP_PARAMS['Grid/RangeMax']
-        remaps.append(('scan_cloud', '/lidar/points'))
+        if lidar_input == 'cloud':
+            # the sim's /lidar/points
+            remaps.append(('scan_cloud', t['scan_cloud_topic']))
+        else:
+            # a real RPLidar's LaserScan; RTAB-Map puts it in 3D through the
+            # lidar_link TF, so the 17 deg tilt is handled the same way
+            slam_params.pop('subscribe_scan_cloud')
+            slam_params['subscribe_scan'] = True
+            remaps.append(('scan', t['scan_topic']))
+    if profile == 'jetson':
+        slam_params.update(JETSON_PARAMS)
     nodes = []
 
     # ---- Wheel + IMU EKF, the default odometry source ----------------------
@@ -223,14 +267,14 @@ def launch_setup(context):
         name='ekf_odom',
         output='screen',
         parameters=[{
-            'use_sim_time': True,
+            'use_sim_time': sim_time,
             'frequency': 50.0,
             'two_d_mode': True,
             'publish_tf': True,
             'odom_frame': 'odom',
             'base_link_frame': 'base_footprint',
             'world_frame': 'odom',
-            'odom0': '/odom',
+            'odom0': t['wheel_odom_topic'],
             # vx, vy from the wheels. NOT vyaw: skid-steer wheels over-report
             # yaw rate ~3.6x (measured 2026-08-30) and, fused next to the gyro,
             # they won -- 2026-10-17 the EKF ended a 2-cycle mission 76 deg off
@@ -242,7 +286,7 @@ def launch_setup(context):
                              False, False, False,
                              False, False, False],
             'odom0_differential': False,
-            'imu0': '/imu',
+            'imu0': t['imu_topic'],
             # Yaw rate ONLY. NO absolute orientation: that would be a heading
             # reference the rules do not let us have, and this IMU has no
             # magnetometer anyway.
@@ -274,11 +318,11 @@ def launch_setup(context):
         executable='rgbd_odometry',
         name='rgbd_odometry',
         output='screen',
-        parameters=[{**COMMON, **VIS_ODOM_PARAMS}],
+        parameters=[{**common, **VIS_ODOM_PARAMS}],
         # Default output is plain 'odom', which is already the Gazebo wheel
         # encoder bridge topic. Leaving it there puts two publishers on one
         # topic and the consumer sees them interleaved.
-        remappings=REMAPPINGS + [('odom', '/odom_visual')],
+        remappings=remaps[:4] + [('odom', '/odom_visual')],
     )
 
     # ---- LiDAR ICP odometry ------------------------------------------------
@@ -290,11 +334,11 @@ def launch_setup(context):
         name='icp_odometry',
         output='screen',
         parameters=[{'frame_id': 'base_footprint', 'odom_frame_id': 'odom',
-                     'use_sim_time': True, 'qos_scan': 2, 'subscribe_scan': True,
+                     'use_sim_time': sim_time, 'qos_scan': 2, 'subscribe_scan': True,
                      **{k: v for k, v in LIDAR_PARAMS.items() if k.startswith('Icp/')},
                      'Icp/RangeMax': range_max,
                      **ICP_ODOM_PARAMS}],
-        remappings=[('scan', '/scan'), ('odom', '/odom_icp')],
+        remappings=[('scan', t['scan_topic']), ('odom', '/odom_icp')],
     )
     nodes.append({'wheel': ekf, 'visual': rgbd_odometry, 'icp': icp_odometry}[odom_source])
 
@@ -308,7 +352,8 @@ def launch_setup(context):
                      # Odometry comes from TF, which carries no covariance, so
                      # this fixed per-link variance is all RTAB-Map knows about
                      # how wrong each odometry step can be.
-                     'odom_tf_linear_variance': odom_linear_variance}],
+                     'odom_tf_linear_variance': odom_linear_variance,
+                     'database_path': db_path}],
         remappings=remaps + [('odom', odom_topic)],
         arguments=['-d'],   # delete the previous database on start
     )
@@ -322,7 +367,8 @@ def launch_setup(context):
         executable='rtabmap_viz',
         name='rtabmap_viz',
         output='screen',
-        parameters=[{**COMMON, 'subscribe_scan_cloud': use_lidar}],
+        parameters=[{**common, 'subscribe_scan_cloud': use_lidar and lidar_input == 'cloud',
+                     'subscribe_scan': use_lidar and lidar_input == 'scan'}],
         remappings=remaps + [('odom', odom_topic)],
     )
     nodes.append(rtabmap)
@@ -340,6 +386,9 @@ def generate_launch_description():
             'odom_linear_variance', default_value='0.001',
             description='per-link odometry variance, m^2, when odometry is read from TF'),
         DeclareLaunchArgument(
+            'database_path', default_value='~/.ros/rtabmap.db',
+            description='RTAB-Map database; give parallel runs their own, or they overwrite each other'),
+        DeclareLaunchArgument(
             'viz', default_value='true',
             description='run rtabmap_viz; false for headless batch runs'),
         DeclareLaunchArgument(
@@ -348,5 +397,14 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'lidar_range_max', default_value='0.0',
             description='LiDAR range cap for ICP and the grid, m, 0 = off; see the wall rule above'),
+        DeclareLaunchArgument(
+            'use_sim_time', default_value='true', description='false on the real rover'),
+        DeclareLaunchArgument(
+            'profile', default_value='pc',
+            description="'pc', or 'jetson' for a Jetson Orin Nano (lighter, 1 Hz map nodes)"),
+        DeclareLaunchArgument(
+            'lidar_input', default_value='cloud',
+            description="'cloud' = the sim's PointCloud2, 'scan' = a real RPLidar LaserScan"),
+        *[DeclareLaunchArgument(k, default_value=v) for k, v in TOPIC_DEFAULTS.items()],
         OpaqueFunction(function=launch_setup),
     ])
