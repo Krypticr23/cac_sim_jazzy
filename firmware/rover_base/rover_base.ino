@@ -1,13 +1,21 @@
 /*
   rover_base.ino -- motor-controller side of scripts/rover_bridge.py (basic).
 
-  Board: Arduino Mega / Uno class (any board with 2 PWM + 2 DIR pins; encoder
-  channel A on interrupt pins). Skid steer: the two motors on each side are
-  wired in parallel to one driver channel.
+  Board: classic ESP32 (Arduino core 2.x or 3.x). Skid steer: the motors on each
+  side are wired in parallel to one driver channel.
 
-  Driver: one PWM + one DIR pin per side (Cytron MDD10A, BTS7960 with the two
-  PWM inputs tied through a DIR switch, L298N with IN2 = !IN1, ...). Change
-  setMotor() if yours wants two PWM pins per channel.
+  Driver: Cytron MDD10A, sign-magnitude. PWM1/DIR1 = left, PWM2/DIR2 = right,
+  3.3 V logic is fine, PWM at 20 kHz (its limit, and above hearing).
+
+  WIRING RULES FOR THIS BOARD
+  - Share GND between the ESP32 and the MDD10A.
+  - Encoder signals must be 3.3 V at the pin. ESP32 inputs are NOT 5 V tolerant:
+    a 5 V push-pull encoder needs a level shifter or divider. Open-collector
+    encoders can use the internal pull-ups set here.
+  - Put 10 k pull-downs on both PWM lines: the pins float during reset, and the
+    MDD10A must not see that as a drive command.
+  - Avoid GPIO 6-11 (flash), 1/3 (USB serial), 0/2/5/12/15 (boot straps) and
+    14 (toggles at boot). 34-39 are input-only and have no pull-ups.
 
   Protocol, 115200 baud, ASCII lines:
     in   "V <left m/s> <right m/s>"   target wheel speeds
@@ -25,19 +33,26 @@
   and test with the wheels off the ground.
 */
 
+#ifndef ARDUINO_ARCH_ESP32
+#error "rover_base.ino targets the ESP32 (LEDC PWM, its own pin map)"
+#endif
+
 // ------------------------------------------------------------ configuration
 #define HAVE_ENCODERS 1
 
-const int PWM_L = 5,  DIR_L = 4;
-const int PWM_R = 6,  DIR_R = 7;
-const int ENC_LA = 2, ENC_LB = 8;      // A on an interrupt pin
-const int ENC_RA = 3, ENC_RB = 9;
+const int PWM_L = 25, DIR_L = 26;      // MDD10A PWM1, DIR1
+const int PWM_R = 32, DIR_R = 33;      // MDD10A PWM2, DIR2
+const int ENC_LA = 18, ENC_LB = 19;
+const int ENC_RA = 21, ENC_RB = 22;
 const bool INVERT_L = false, INVERT_R = true;   // right side usually mirrored
 const bool INVERT_ENC_L = false, INVERT_ENC_R = true;
 
-const float WHEEL_RADIUS = 0.16;        // m   (match rover_bridge wheel_radius)
-const float TICKS_PER_REV = 1440.0;     // per WHEEL rev, x1 decoding as below (match ticks_per_rev)
-const float MAX_SPEED_MPS = 0.40;       // wheel speed at PWM 255, measured
+const float WHEEL_RADIUS = 0.0845;      // m, cac_bot (match rover_bridge wheel_radius)
+const float TICKS_PER_REV = 1440.0;     // PLACEHOLDER: per WHEEL rev, x1 decoding as below (match ticks_per_rev)
+const float MAX_SPEED_MPS = 0.40;       // PLACEHOLDER: wheel speed at PWM 255, measured
+const int MAX_PWM = 80;                 // of 255. Bench cap: a wrong encoder sign or tick count
+                                        // makes the PI loop run away. Raise once both are proven.
+const int PWM_HZ = 20000, PWM_BITS = 8;
 const unsigned long WATCHDOG_MS = 500;
 const unsigned long REPORT_MS = 20;
 const unsigned long CONTROL_MS = 20;
@@ -52,14 +67,23 @@ unsigned long lastCmd = 0, lastReport = 0, lastControl = 0;
 char buf[48];
 byte len = 0;
 
-void isrL() { bool b = digitalRead(ENC_LB); ticksL += (b ^ INVERT_ENC_L) ? -1 : 1; }
-void isrR() { bool b = digitalRead(ENC_RB); ticksR += (b ^ INVERT_ENC_R) ? -1 : 1; }
+void IRAM_ATTR isrL() { bool b = digitalRead(ENC_LB); ticksL += (b ^ INVERT_ENC_L) ? -1 : 1; }
+void IRAM_ATTR isrR() { bool b = digitalRead(ENC_RB); ticksR += (b ^ INVERT_ENC_R) ? -1 : 1; }
+
+// The LEDC API changed in core 3.0: pins replaced channels.
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+void pwmAttach(int pin, int ch) { ledcAttach(pin, PWM_HZ, PWM_BITS); }
+void pwmWrite(int pin, int duty) { ledcWrite(pin, duty); }
+#else
+void pwmAttach(int pin, int ch) { ledcSetup(ch, PWM_HZ, PWM_BITS); ledcAttachPin(pin, ch); }
+void pwmWrite(int pin, int duty) { ledcWrite(pin == PWM_L ? 0 : 1, duty); }
+#endif
 
 void setMotor(int pwmPin, int dirPin, bool invert, int pwm) {
-  pwm = constrain(pwm, -255, 255);
+  pwm = constrain(pwm, -MAX_PWM, MAX_PWM);
   bool fwd = (pwm >= 0) ^ invert;
   digitalWrite(dirPin, fwd ? HIGH : LOW);
-  analogWrite(pwmPin, abs(pwm));
+  pwmWrite(pwmPin, abs(pwm));
 }
 
 void stopAll() {
@@ -97,7 +121,7 @@ void readSerial() {
 
 void control(float dt) {
 #if HAVE_ENCODERS
-  noInterrupts(); long l = ticksL, r = ticksR; interrupts();
+  long l = ticksL, r = ticksR;     // aligned 32-bit reads are atomic on the ESP32
   float mPerTick = 2.0 * PI * WHEEL_RADIUS / TICKS_PER_REV;
   float vL = (l - prevL) * mPerTick / dt, vR = (r - prevR) * mPerTick / dt;
   prevL = l; prevR = r;
@@ -118,8 +142,8 @@ void control(float dt) {
 }
 
 void setup() {
-  pinMode(PWM_L, OUTPUT); pinMode(DIR_L, OUTPUT);
-  pinMode(PWM_R, OUTPUT); pinMode(DIR_R, OUTPUT);
+  pinMode(DIR_L, OUTPUT); pinMode(DIR_R, OUTPUT);
+  pwmAttach(PWM_L, 0); pwmAttach(PWM_R, 1);
   stopAll();
 #if HAVE_ENCODERS
   pinMode(ENC_LA, INPUT_PULLUP); pinMode(ENC_LB, INPUT_PULLUP);
@@ -144,7 +168,7 @@ void loop() {
   }
 #if HAVE_ENCODERS
   if (now - lastReport >= REPORT_MS) {
-    noInterrupts(); long l = ticksL, r = ticksR; interrupts();
+    long l = ticksL, r = ticksR;
     Serial.print("E "); Serial.print(l); Serial.print(' '); Serial.println(r);
     lastReport = now;
   }

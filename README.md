@@ -293,18 +293,33 @@ has two mapping modes:
   YOLO. See [Jetson Orin Nano](#jetson-orin-nano).
 
 ```
- keyboard / nav  --/cmd_vel-->  rover_bridge.py  --USB serial-->  Arduino (rover_base.ino)  -->  motor driver
+ keyboard / nav  --/cmd_vel-->  rover_bridge.py  --USB serial-->  ESP32 (rover_base.ino)  -->  Cytron MDD10A
                                       |   <-- "E <ticks> <ticks>" encoders ---|
                                       +--> /odom, TF odom->base_footprint
  RPLidar  --> rplidar_ros --> /scan --> slam_toolbox --> /map, TF map->odom
 ```
 
-**1. Firmware.** Open `firmware/rover_base/rover_base.ino` in the Arduino IDE.
-Set the pins, `WHEEL_RADIUS`, `TICKS_PER_REV`, `MAX_SPEED_MPS` and
-`HAVE_ENCODERS` for your hardware, then upload it. It expects one PWM pin and
-one direction pin per side, with the two motors on each side wired in parallel;
-edit `setMotor()` if your driver differs. It stops the motors by itself if the
-bridge goes quiet for 0.5 s.
+**1. Firmware.** Open `firmware/rover_base/rover_base.ino` in the Arduino IDE with
+the esp32 board package (core 2.x or 3.x). It targets a classic ESP32 and a Cytron
+MDD10A, one PWM and one direction pin per side, with the motors on each side wired
+in parallel. Default pins:
+
+| Signal | Left | Right |
+|---|---|---|
+| MDD10A PWM | GPIO 25 (PWM1) | GPIO 32 (PWM2) |
+| MDD10A DIR | GPIO 26 (DIR1) | GPIO 33 (DIR2) |
+| Encoder A | GPIO 18 | GPIO 21 |
+| Encoder B | GPIO 19 | GPIO 22 |
+
+Encoder signals must be 3.3 V at the pin: ESP32 inputs are not 5 V tolerant. Tie
+the grounds together and put 10 k pull-downs on both PWM lines. Set `TICKS_PER_REV`,
+`MAX_SPEED_MPS` and `HAVE_ENCODERS` for your hardware, then upload it. `MAX_PWM`
+ships at 80 of 255 for the bench; raise it once direction and tick count are proven.
+It stops the motors by itself if the bridge goes quiet for 0.5 s.
+
+Most ESP32 boards show up as `/dev/ttyUSB*`, not `/dev/ttyACM0`, so pass `mcu_port`.
+Use the `/dev/serial/by-id/` path: a board with a CP2102 has the same USB ID as the
+RPLidar, and the `/dev/rplidar` udev rule matches it too.
 
 Serial protocol, 115200 baud, ASCII lines:
 
@@ -485,7 +500,7 @@ launch/marker_nav.launch.py  ArUco marker detection and route following (cac_are
 launch/rover_real.launch.py  REAL rover: RPLidar + rover_bridge + slam_toolbox, or RealSense +
                              RTAB-Map (+ YOLO, RViz); Jetson settings by default
 config/slam_toolbox_rover.yaml, config/rover_real.rviz   for rover_real.launch.py
-firmware/rover_base/         Arduino motor + encoder firmware for rover_bridge.py
+firmware/rover_base/         ESP32 + MDD10A motor and encoder firmware for rover_bridge.py
 config/mapping.rviz          RViz view: map, lidar, robot, YOLO
 config/route.yaml            marker route for cac_arena
 models/                      terrain heightmaps, ArUco markers, sand pile
