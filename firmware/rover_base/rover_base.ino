@@ -1,18 +1,20 @@
 /*
   rover_base.ino -- motor-controller side of scripts/rover_bridge.py (basic).
 
-  Board: classic ESP32 (Arduino core 2.x or 3.x). Skid steer: the motors on each
-  side are wired in parallel to one driver channel.
+  Board: classic ESP32 (Arduino core 2.x or 3.x). The pin map is meant for a
+  WEMOS D1 R32, unconfirmed: check each pin exists on the board in hand.
 
-  Driver: Cytron MDD10A, sign-magnitude. PWM1/DIR1 = left, PWM2/DIR2 = right,
-  3.3 V logic is fine, PWM at 20 kHz (its limit, and above hearing).
+  Drivers: two Cytron MDD10A, four motors, one motor per channel. Sign-magnitude,
+  3.3 V logic is fine, PWM at 20 kHz (its limit, and above hearing). Skid steer:
+  every motor on a side gets that side's command. MOTORS[] says which channel
+  belongs to which side.
 
   WIRING RULES FOR THIS BOARD
   - Share GND between the ESP32 and the MDD10A.
   - Encoder signals must be 3.3 V at the pin. ESP32 inputs are NOT 5 V tolerant:
     a 5 V push-pull encoder needs a level shifter or divider. Open-collector
     encoders can use the internal pull-ups set here.
-  - Put 10 k pull-downs on both PWM lines: the pins float during reset, and the
+  - Put 10 k pull-downs on all four PWM lines: the pins float during reset, and the
     MDD10A must not see that as a drive command.
   - Avoid GPIO 6-11 (flash), 1/3 (USB serial), 0/2/5/12/15 (boot straps) and
     14 (toggles at boot). 34-39 are input-only and have no pull-ups.
@@ -38,13 +40,18 @@
 #endif
 
 // ------------------------------------------------------------ configuration
-#define HAVE_ENCODERS 1
+#define HAVE_ENCODERS 0     // 1 only once they are wired: unwired, the PI loop drives to MAX_PWM
 
-const int PWM_L = 25, DIR_L = 26;      // MDD10A PWM1, DIR1
-const int PWM_R = 32, DIR_R = 33;      // MDD10A PWM2, DIR2
-const int ENC_LA = 18, ENC_LB = 19;
+struct Motor { int pwm, dir, ch; bool invert, right; };
+const Motor MOTORS[] = {   // ASSUMED: driver 1 = left, driver 2 = right. Fix to match the rover.
+  {25, 26, 0, false, false},   // driver 1 PWM1, DIR1
+  {27, 13, 1, false, false},   // driver 1 PWM2, DIR2
+  {16, 17, 2, true,  true},    // driver 2 PWM1, DIR1
+  {23,  4, 3, true,  true},    // driver 2 PWM2, DIR2
+};
+const int ENC_LA = 18, ENC_LB = 19;    // one encoder per side
 const int ENC_RA = 21, ENC_RB = 22;
-const bool INVERT_L = false, INVERT_R = true;   // right side usually mirrored
+// Reserved, no code yet: RC iBUS RX 14; ADC 34, 35, 36, 39 for 3 current + 1 voltage sensor.
 const bool INVERT_ENC_L = false, INVERT_ENC_R = true;
 
 const float WHEEL_RADIUS = 0.0845;      // m, cac_bot (match rover_bridge wheel_radius)
@@ -72,25 +79,28 @@ void IRAM_ATTR isrR() { bool b = digitalRead(ENC_RB); ticksR += (b ^ INVERT_ENC_
 
 // The LEDC API changed in core 3.0: pins replaced channels.
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
-void pwmAttach(int pin, int ch) { ledcAttach(pin, PWM_HZ, PWM_BITS); }
-void pwmWrite(int pin, int duty) { ledcWrite(pin, duty); }
+void pwmAttach(const Motor &m) { ledcAttach(m.pwm, PWM_HZ, PWM_BITS); }
+void pwmWrite(const Motor &m, int duty) { ledcWrite(m.pwm, duty); }
 #else
-void pwmAttach(int pin, int ch) { ledcSetup(ch, PWM_HZ, PWM_BITS); ledcAttachPin(pin, ch); }
-void pwmWrite(int pin, int duty) { ledcWrite(pin == PWM_L ? 0 : 1, duty); }
+void pwmAttach(const Motor &m) { ledcSetup(m.ch, PWM_HZ, PWM_BITS); ledcAttachPin(m.pwm, m.ch); }
+void pwmWrite(const Motor &m, int duty) { ledcWrite(m.ch, duty); }
 #endif
 
-void setMotor(int pwmPin, int dirPin, bool invert, int pwm) {
+void setSide(bool right, int pwm) {
   pwm = constrain(pwm, -MAX_PWM, MAX_PWM);
-  bool fwd = (pwm >= 0) ^ invert;
-  digitalWrite(dirPin, fwd ? HIGH : LOW);
-  pwmWrite(pwmPin, abs(pwm));
+  for (const Motor &m : MOTORS) {
+    if (m.right != right) continue;
+    bool fwd = (pwm >= 0) ^ m.invert;
+    digitalWrite(m.dir, fwd ? HIGH : LOW);
+    pwmWrite(m, abs(pwm));
+  }
 }
 
 void stopAll() {
   targetL = targetR = 0;
   integL = integR = 0;
-  setMotor(PWM_L, DIR_L, INVERT_L, 0);
-  setMotor(PWM_R, DIR_R, INVERT_R, 0);
+  setSide(false, 0);
+  setSide(true, 0);
 }
 
 void handleLine(char *s) {
@@ -137,13 +147,12 @@ void control(float dt) {
   int pwmL = targetL / MAX_SPEED_MPS * 255;
   int pwmR = targetR / MAX_SPEED_MPS * 255;
 #endif
-  setMotor(PWM_L, DIR_L, INVERT_L, pwmL);
-  setMotor(PWM_R, DIR_R, INVERT_R, pwmR);
+  setSide(false, pwmL);
+  setSide(true, pwmR);
 }
 
 void setup() {
-  pinMode(DIR_L, OUTPUT); pinMode(DIR_R, OUTPUT);
-  pwmAttach(PWM_L, 0); pwmAttach(PWM_R, 1);
+  for (const Motor &m : MOTORS) { pinMode(m.dir, OUTPUT); pwmAttach(m); }
   stopAll();
 #if HAVE_ENCODERS
   pinMode(ENC_LA, INPUT_PULLUP); pinMode(ENC_LB, INPUT_PULLUP);

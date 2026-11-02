@@ -293,27 +293,32 @@ has two mapping modes:
   YOLO. See [Jetson Orin Nano](#jetson-orin-nano).
 
 ```
- keyboard / nav  --/cmd_vel-->  rover_bridge.py  --USB serial-->  ESP32 (rover_base.ino)  -->  Cytron MDD10A
+ keyboard / nav  --/cmd_vel-->  rover_bridge.py  --USB serial-->  ESP32 (rover_base.ino)  -->  2 x Cytron MDD10A
                                       |   <-- "E <ticks> <ticks>" encoders ---|
                                       +--> /odom, TF odom->base_footprint
  RPLidar  --> rplidar_ros --> /scan --> slam_toolbox --> /map, TF map->odom
 ```
 
 **1. Firmware.** Open `firmware/rover_base/rover_base.ino` in the Arduino IDE with
-the esp32 board package (core 2.x or 3.x). It targets a classic ESP32 and a Cytron
-MDD10A, one PWM and one direction pin per side, with the motors on each side wired
-in parallel. Default pins:
+the esp32 board package (core 2.x or 3.x). It targets a classic ESP32 and two Cytron
+MDD10As, four motors with one motor per channel; every motor on a side gets that
+side's command. The default pins are meant for a WEMOS D1 R32, which is unconfirmed,
+and `MOTORS[]` assumes driver 1 is left and driver 2 is right:
 
-| Signal | Left | Right |
+| Signal | Channel 1 | Channel 2 |
 |---|---|---|
-| MDD10A PWM | GPIO 25 (PWM1) | GPIO 32 (PWM2) |
-| MDD10A DIR | GPIO 26 (DIR1) | GPIO 33 (DIR2) |
-| Encoder A | GPIO 18 | GPIO 21 |
-| Encoder B | GPIO 19 | GPIO 22 |
+| Driver 1 PWM | GPIO 25 | GPIO 27 |
+| Driver 1 DIR | GPIO 26 | GPIO 13 |
+| Driver 2 PWM | GPIO 16 | GPIO 23 |
+| Driver 2 DIR | GPIO 17 | GPIO 4 |
+
+Encoders, one per side, left A/B GPIO 18/19, right A/B GPIO 21/22. Reserved, no code
+yet: RC receiver iBUS on GPIO 14, and GPIO 34, 35, 36, 39 for the current and voltage
+sensors (ESP32 ADC limit 3.3 V).
 
 Encoder signals must be 3.3 V at the pin: ESP32 inputs are not 5 V tolerant. Tie
-the grounds together and put 10 k pull-downs on both PWM lines. Set `TICKS_PER_REV`,
-`MAX_SPEED_MPS` and `HAVE_ENCODERS` for your hardware, then upload it. `MAX_PWM`
+the grounds together and put 10 k pull-downs on all four PWM lines. Set `TICKS_PER_REV`,
+`MAX_SPEED_MPS` and `HAVE_ENCODERS` for your hardware, then upload it. `HAVE_ENCODERS` ships at 0, open loop. `MAX_PWM`
 ships at 80 of 255 for the bench; raise it once direction and tick count are proven.
 It stops the motors by itself if the bridge goes quiet for 0.5 s.
 
@@ -500,7 +505,7 @@ launch/marker_nav.launch.py  ArUco marker detection and route following (cac_are
 launch/rover_real.launch.py  REAL rover: RPLidar + rover_bridge + slam_toolbox, or RealSense +
                              RTAB-Map (+ YOLO, RViz); Jetson settings by default
 config/slam_toolbox_rover.yaml, config/rover_real.rviz   for rover_real.launch.py
-firmware/rover_base/         ESP32 + MDD10A motor and encoder firmware for rover_bridge.py
+firmware/rover_base/         ESP32 + two MDD10A motor and encoder firmware for rover_bridge.py
 config/mapping.rviz          RViz view: map, lidar, robot, YOLO
 config/route.yaml            marker route for cac_arena
 models/                      terrain heightmaps, ArUco markers, sand pile
