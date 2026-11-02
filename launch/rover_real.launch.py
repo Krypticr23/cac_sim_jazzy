@@ -7,7 +7,7 @@ Nano"); runs the same on a laptop.
     # basic: level lidar, 2D slam_toolbox map, drive with teleop
     ros2 launch cac_sim rover_real.launch.py
     ros2 launch cac_sim rover_real.launch.py lidar_port:=/dev/ttyUSB0 mcu_port:=/dev/ttyACM0 \\
-        lidar_baud:=115200 encoders:=true rviz:=true
+        lidar_baud:=256000 encoders:=true rviz:=true
 
     # the competition setup, the one the sim runs: RealSense + 17 deg tilted
     # lidar into RTAB-Map, wheel+gyro EKF, YOLO backup, Jetson-sized settings
@@ -24,13 +24,15 @@ Starts
   rplidar_ros            the lidar driver, /scan in frame lidar_link
   rover_bridge.py        /cmd_vel -> motor controller over serial, /odom (+ TF odom->base_footprint
                          with slam_toolbox; with rtabmap the EKF publishes that TF)
-  robot_state_publisher  the rover's frames from urdf/rover.urdf.xacro
+  robot_state_publisher  the rover's frames from urdf/<model>.urdf.xacro (model:=rover|cac_bot)
   mapping:=slam_toolbox  online async 2D mapping: /map + TF map->odom (config/slam_toolbox_rover.yaml)
   mapping:=rtabmap       launch/rtabmap.launch.py with use_sim_time false, the RealSense
                          topics, lidar_input scan and profile (default jetson)
   realsense:=true        realsense2_camera, 640x480 @ 15 Hz colour + aligned depth + IMU
                          (default: true with rtabmap, false with slam_toolbox)
   yolo:=true             scripts/yolo_obstacles.py --real, in yolo_python (a venv)
+  nav:=true              launch/nav.launch.py: Nav2 + STVL local costmap on the RealSense
+                         (needs mapping:=rtabmap); goals with scripts/nav_goal.py --real
   rviz:=true             rviz2, config/rover_real.rviz (leave it off on the Jetson itself;
                          run it on a laptop on the same ROS_DOMAIN_ID)
 
@@ -50,17 +52,26 @@ import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, ExecuteProcess, GroupAction, IncludeLaunchDescription,
-                            OpaqueFunction)
+                            OpaqueFunction, SetEnvironmentVariable)
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
 
 CAM = '/camera/camera'    # realsense2_camera 4.5x: camera_namespace/camera_name
 
 
+def large_images():
+    # whole camera frames over shared memory; the file says why
+    return SetEnvironmentVariable('FASTRTPS_DEFAULT_PROFILES_FILE',
+                                  os.path.join(get_package_share_directory('cac_sim'), 'config',
+                                               'fastdds_large_images.xml'))
+
+
 def include(path, args):
     # forwarding=False: the included launch sees only `args`, not this file's
-    # arguments (rs_launch.py warns about every one it does not know)
-    return GroupAction([IncludeLaunchDescription(PythonLaunchDescriptionSource(path),
+    # arguments (rs_launch.py warns about every one it does not know). It does not
+    # see this file's environment either, so large_images() again.
+    return GroupAction([large_images(),
+                        IncludeLaunchDescription(PythonLaunchDescriptionSource(path),
                                                  launch_arguments=args.items())],
                        scoped=True, forwarding=False)
 
@@ -78,21 +89,34 @@ def launch_setup(context):
         raise RuntimeError('mapping:=rtabmap needs the RealSense (images, depth and the gyro)')
     if on('yolo') and not realsense:
         raise RuntimeError('yolo:=true needs the RealSense')
+    if on('nav') and mapping != 'rtabmap':
+        raise RuntimeError('nav:=true needs mapping:=rtabmap (map -> odom and /map)')
 
     import xacro
-    description = xacro.process_file(os.path.join(share, 'urdf', 'rover.urdf.xacro'),
+    model = a['model']
+    if model not in DRIVE:
+        raise RuntimeError(f'model:={model}: expected one of {sorted(DRIVE)}')
+    wheel_r, track = DRIVE[model]
+    description = xacro.process_file(os.path.join(share, 'urdf', f'{model}.urdf.xacro'),
                                      mappings={'lidar_tilt_deg': tilt}).toxml()
     out = [
         Node(package='rplidar_ros', executable='rplidar_composition', name='rplidar', output='screen',
              parameters=[{'serial_port': a['lidar_port'],
                           'serial_baudrate': int(a['lidar_baud']),
                           'frame_id': 'lidar_link',
-                          'angle_compensate': True,
+                          # Only in Standard (360 points, fixed length). rplidar_ros 2.1.0 on an A2M12
+                          # aborts with heap corruption if it compensates a denser mode (Sensitivity 4
+                          # of 4 starts, Boost 4 of 6). Boost uncompensated: ~1180 points, stable, but
+                          # the length changes every scan, which slam_toolbox may not accept.
+                          'angle_compensate': a['lidar_scan_mode'] == 'Standard',
+                          'scan_mode': a['lidar_scan_mode'],
                           'inverted': False}]),
 
         Node(package='cac_sim', executable='rover_bridge.py', name='rover_bridge', output='screen',
              parameters=[{'port': a['mcu_port'],
                           'encoders': on('encoders'),
+                          'wheel_radius': wheel_r,
+                          'track': track,
                           # with rtabmap the EKF owns odom->base_footprint
                           'publish_tf': mapping != 'rtabmap'}]),
 
@@ -137,6 +161,15 @@ def launch_setup(context):
                 'scan_topic': '/scan',
             }))
 
+    if on('nav'):
+        out.append(include(os.path.join(share, 'launch', 'nav.launch.py'), {
+            'use_sim_time': 'false',
+            'profile': a['profile'],
+            'model': model,
+            'depth_topic': CAM + '/aligned_depth_to_color/image_raw',
+            'depth_info_topic': CAM + '/aligned_depth_to_color/camera_info',
+        }))
+
     if on('yolo'):
         cmd = [os.path.expanduser(a['yolo_python']), os.path.join(share, 'scripts', 'yolo_obstacles.py'),
                '--real', '--weights', os.path.expanduser(a['yolo_weights']),
@@ -149,11 +182,22 @@ def launch_setup(context):
     return out
 
 
+# Wheel radius and track (wheel centre to centre), m, per urdf/<model>.urdf.xacro;
+# rover_bridge.py turns /cmd_vel into wheel speeds and ticks into odometry with them.
+DRIVE = {
+    'rover': (0.16, 0.74),
+    'cac_bot': (0.0845, 0.4264),
+}
+
+
 def generate_launch_description():
     arg = DeclareLaunchArgument
     return LaunchDescription([
+        large_images(),
+        arg('model', default_value='rover', description="urdf/<model>.urdf.xacro: 'rover' or 'cac_bot'"),
         arg('lidar_port', default_value='/dev/ttyUSB0'),
-        arg('lidar_baud', default_value='115200'),
+        arg('lidar_baud', default_value='256000', description='A2M12; see above for others'),
+        arg('lidar_scan_mode', default_value='Standard', description='Standard, Boost or Sensitivity'),
         arg('mcu_port', default_value='/dev/ttyACM0'),
         arg('encoders', default_value='true', description='false: odometry dead-reckoned from commands'),
         arg('mapping', default_value='slam_toolbox', description='slam_toolbox, rtabmap or none'),
@@ -163,6 +207,7 @@ def generate_launch_description():
         arg('profile', default_value='jetson', description="RTAB-Map settings: 'jetson' or 'pc'"),
         arg('lidar_range_max', default_value='0.0', description='RTAB-Map lidar range cap, m; the wall rule'),
         arg('database_path', default_value='~/.ros/rtabmap.db'),
+        arg('nav', default_value='false', description='Nav2 + STVL (needs mapping:=rtabmap)'),
         arg('yolo', default_value='false'),
         arg('yolo_python', default_value='~/cac_ws/yolo_venv/bin/python',
             description='python with ultralytics (and ROS via --system-site-packages)'),

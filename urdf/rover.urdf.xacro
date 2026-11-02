@@ -133,6 +133,17 @@
     <origin xyz="0 0 ${wheel_r}" rpy="0 0 0"/>
   </joint>
 
+  <!-- Where the chassis actually pivots: 0.30 m ahead of base_footprint, near the
+       front axle (measured 2026-10-16; PIVOT_X in scripts/loader_mission.py). This
+       point moves like a unicycle under (v, w), so Nav2 steers it
+       (robot_base_frame in config/nav2_rover.yaml). Re-measure on the real rover. -->
+  <link name="pivot_link"/>
+  <joint name="pivot_joint" type="fixed">
+    <parent link="base_footprint"/>
+    <child link="pivot_link"/>
+    <origin xyz="0.30 0 0" rpy="0 0 0"/>
+  </joint>
+
   <xacro:macro name="rail_v" params="x y z sx sy sz pitch:=0">
     <visual>
       <origin xyz="${x} ${y} ${z}" rpy="0 ${pitch} 0"/>
@@ -316,21 +327,25 @@
   <xacro:wheel name="rear_left"   x="${-wheelbase/2}" y="${ track/2}"/>
   <xacro:wheel name="rear_right"  x="${-wheelbase/2}" y="${-track/2}"/>
 
-  <!-- ================= 2-DOF over-the-top loader =================
+  <!-- ================= 1-DOF over-the-top loader =================
 
-       Two joints, both pitch: the LIFT ARM pivots on the frame's front posts,
-       low (as in the team CAD), and the BUCKET pivots at the arm tip. The rover
-       digs by DRIVING the bucket into the pile with the arm level, curls the
-       bucket, then swings the arm up past vertical and tips the load backwards,
-       mouth down, onto the high front end of the hopper floor.
+       One joint: the LIFT ARM pivots on the frame's front posts, low (as in the
+       team CAD), and the BUCKET is welded to the arm tip at a fixed angle
+       (bkt_mount), as on the team's part: the claw has no joint of its own. The
+       rover digs by DRIVING the bucket into the pile with the arm level, then
+       lifts. Lifting is also what tips the bucket: its world pitch is simply
+       lift + bkt_mount, so raising the arm curls the lip up and keeps the load
+       in, and swinging it on past vertical turns the mouth down and back over
+       the hopper and pours.
 
-       ANGLES. Both joints pitch about +y, so positive tips +x DOWN, and the
-       bucket's pitch in the world is simply lift + bucket. Lift 0 is the arm
-       horizontal forward, which with this low pivot is also the dig pose
-       (bucket floor just under grade). About -1.85 is past vertical over the
-       top; with the bucket at world pitch about -2.2 the mouth faces down and
-       back and the whole bucket is ABOVE the arm tip, so pouring never puts
-       the lip into the hopper floor.
+       ANGLES. The lift pitches about +y, so positive tips +x DOWN. Lift 0 is
+       the arm horizontal forward, which with this low pivot is also the dig
+       pose: bkt_mount 0 puts the floor level there, a few mm under grade.
+       About -0.35 (carry) the lip stands 0.13 m above the heel. The load
+       starts to slide out the open top past about -1.6, with the bucket above
+       the front of the frame, and by -2.25 (dump) the mouth faces down over the
+       middle of the hopper with the whole bucket ABOVE the arm tip, so the lip
+       never reaches the hopper floor or the rim.
 
        WHY CAPTURE CAN BE PHYSICAL. A blade sliding ALONG rigid ground meets a
        resting grain at some height h above its base and can only push it. This
@@ -350,6 +365,10 @@
   <xacro:property name="bkt_w"     value="0.56"/>
   <xacro:property name="bkt_t"     value="0.012"/>
   <xacro:property name="bucket_mass" value="2.5"/>
+  <!-- Bucket floor pitch relative to the arm, rad, positive lip DOWN. 0 puts the
+       floor level at the dig pose (lift ~0). Change it here and in BKT_MOUNT in
+       scripts/loader_mission.py together. -->
+  <xacro:property name="bkt_mount" value="0.0"/>
 
   <material name="arm_orange"><color rgba="0.85 0.45 0.10 1"/></material>
   <material name="bucket_steel"><color rgba="0.45 0.47 0.50 1"/></material>
@@ -359,7 +378,7 @@
     <child link="lift_arm_link"/>
     <origin xyz="${lift_x} 0 ${lift_z}"/>
     <axis xyz="0 1 0"/>
-    <limit lower="-2.10" upper="0.50" effort="600" velocity="1.5"/>
+    <limit lower="-2.50" upper="0.50" effort="600" velocity="1.5"/>
     <dynamics damping="4.0" friction="1.0"/>
   </joint>
   <link name="lift_arm_link">
@@ -405,16 +424,17 @@
     </visual>
   </link>
 
-  <joint name="loader_bucket_joint" type="revolute">
+  <!-- FIXED: the bucket has no actuator. preserveFixedJoint (below) keeps it a
+       link of its own instead of lumping it into lift_arm_link, so its friction
+       and collide bitmask still reach its collisions. -->
+  <joint name="loader_bucket_joint" type="fixed">
     <parent link="lift_arm_link"/>
     <child link="bucket_link"/>
-    <origin xyz="${arm_len} 0 0"/>
-    <axis xyz="0 1 0"/>
-    <!-- -1.2 curls it hard back at the dig; +1.6 is reached on the way up,
-         where the arm is near -1.85 and the bucket still holds carry pitch. -->
-    <limit lower="-1.20" upper="2.00" effort="300" velocity="2.0"/>
-    <dynamics damping="1.5" friction="0.5"/>
+    <origin xyz="${arm_len} 0 0" rpy="0 ${bkt_mount} 0"/>
   </joint>
+  <gazebo reference="loader_bucket_joint">
+    <preserveFixedJoint>true</preserveFixedJoint>
+  </gazebo>
   <!-- Pivot at the top of the back wall; the scoop hangs below it and opens at
        +x (the lip, toothed on the real part) and +z. Collisions deliberately
        unnamed so the <gazebo> block below reaches all of them. -->
@@ -778,8 +798,8 @@
       <topic>joint_states</topic>
     </plugin>
     <!--
-      Loader joint position controllers, target angle in radians on each
-      topic. The lift carries arm + bucket + load on a 0.85 m lever, about
+      Loader lift position controller, target angle in radians on the
+      topic (the bucket is fixed to the arm). The lift carries arm + bucket + load on a 0.85 m lever, about
       80 Nm with a full bucket, so its holding torque sets the gains; the
       integral term removes the gravity droop a pure P always leaves. Big
       moves are RAMPED by loader_mission.py, not stepped: a 2.5 rad step
@@ -790,7 +810,7 @@
       <joint_name>loader_lift_joint</joint_name>
       <topic>arm/lift_cmd</topic>
       <!-- Rest STOWED: arm folded upright, bucket over the front of the frame
-           (loader_mission.TRAVEL_Q / CARRY_P). Resting at 0 left the arm level at
+           (loader_mission.TRAVEL_Q). Resting at 0 left the arm level at
            axle height with the bucket at the ground, so the first lift swept it
            up through anything standing in front; 2026-10-16 that was a start-zone
            marker plate, and the arm levered the rover 36 deg onto its nose. This
@@ -803,19 +823,6 @@
       <i_min>-250</i_min>
       <cmd_max>450</cmd_max>
       <cmd_min>-450</cmd_min>
-    </plugin>
-    <plugin filename="gz-sim-joint-position-controller-system"
-            name="gz::sim::systems::JointPositionController">
-      <joint_name>loader_bucket_joint</joint_name>
-      <topic>arm/bucket_cmd</topic>
-      <initial_position>0.9</initial_position>
-      <p_gain>350</p_gain>
-      <i_gain>150</i_gain>
-      <d_gain>40</d_gain>
-      <i_max>150</i_max>
-      <i_min>-150</i_min>
-      <cmd_max>200</cmd_max>
-      <cmd_min>-200</cmd_min>
     </plugin>
     <!-- Rear gate, 0 shut, ~1.4 open. Stiff enough to hold a full hopper
          shut against the load leaning on it from the slope. -->

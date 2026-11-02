@@ -1,0 +1,17 @@
+# Named waypoints for scripts/waypoints.py, in ARENA coordinates (rulebook
+# schematic: origin at the starting-zone corner, x along the 9 m length, y
+# across the 5 m width), heading in degrees (0 = +x, 90 = +y).
+#
+# Only zones go here, never obstacles: the rulebook (Autonomy Rules 6) forbids
+# uploading obstacle locations, and boulders and craters are re-placed at random
+# before every attempt anyway. Nav2 plans around what the rover itself sees.
+#
+# dig_lane / berm match scripts/competition_mission.py (lane x 7.7, unload with
+# the rear gate over the target centre). Re-check them against the real arena
+# and the real pile before a run.
+waypoints:
+  start:         [1.00, 1.00,   0]   # middle of the 2 x 2 m starting zone
+  start_exit:    [1.70, 1.00,   0]   # nose at the starting zone's east edge
+  excavation:    [5.30, 2.50,   0]   # just inside the excavation zone, mid-width
+  dig_lane:      [7.70, 3.40, -90]   # facing south down the dig lane, short of the pile
+  berm:          [7.70, 3.75, -90]   # facing south, rear gate over the berm target

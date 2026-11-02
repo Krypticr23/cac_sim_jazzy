@@ -45,7 +45,11 @@ def generate_launch_description():
     # so every /world/cac_arena/... topic is the same whichever file is loaded.
     world_path = PathJoinSubstitution(
         [pkg_share, 'worlds', [LaunchConfiguration('world'), '.sdf']])
-    xacro_path = os.path.join(pkg_share, 'urdf', 'rover.urdf.xacro')
+    # model:=cac_bot selects urdf/cac_bot.urdf.xacro, the team's Fusion export;
+    # the default is the stand-in, urdf/rover.urdf.xacro. Both keep the same
+    # joint names and topics, so nothing below changes with the choice.
+    xacro_path = PathJoinSubstitution(
+        [pkg_share, 'urdf', [LaunchConfiguration('model'), '.urdf.xacro']])
 
     gui = LaunchConfiguration('gui')
     route_markers = LaunchConfiguration('route_markers')
@@ -62,7 +66,18 @@ def generate_launch_description():
         + os.environ.get('GZ_SIM_RESOURCE_PATH', ''),
     )
 
-    robot_description = ParameterValue(Command(['xacro ', xacro_path]), value_type=str)
+    # gate_side, gate_stroke, gate_jambs and gate_open_top only mean something to
+    # cac_bot.urdf.xacro; xacro ignores an
+    # argument the file does not declare, so it is safe to pass to either.
+    # gate_side:=front (default) is the CAD as drawn and the team's design;
+    # gate_side:=rear is a what-if with the floor turned round. An empty gate_stroke takes
+    # that side's default (rear 0.18, front 0.13).
+    robot_description = ParameterValue(
+        Command(['xacro ', xacro_path, ' gate_side:=', LaunchConfiguration('gate_side'),
+                 ' gate_stroke:=', LaunchConfiguration('gate_stroke'),
+                 ' gate_jambs:=', LaunchConfiguration('gate_jambs'),
+                 ' gate_open_top:=', LaunchConfiguration('gate_open_top')]),
+        value_type=str)
 
     # gui:=false has to select a different command line, not just a different
     # flag: `gz sim` always starts the GUI, and only `gz sim -s` runs
@@ -152,13 +167,12 @@ def generate_launch_description():
             # these points are 3D and RTAB-Map can tell ground from rock.
             '/lidar/points@sensor_msgs/msg/PointCloud2[gz.msgs.PointCloudPacked',
             '/model/cac_rover/pose@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V',
-            # Loader joint targets, radians, ROS -> Gazebo. Each maps to a
-            # JointPositionController in rover.urdf.xacro. These are the only
+            # Loader lift target, radians, ROS -> Gazebo (the bucket is fixed
+            # to the arm). Maps to a JointPositionController in rover.urdf.xacro. These are the only
             # ROS-to-Gazebo topics besides /cmd_vel, so note the ']' direction:
             # bridging them the wrong way gives you a topic that exists, accepts
             # publications and does nothing at all.
             '/arm/lift_cmd@std_msgs/msg/Float64]gz.msgs.Double',
-            '/arm/bucket_cmd@std_msgs/msg/Float64]gz.msgs.Double',
             # Rear hopper gate, radians, 0 shut; see loader_mission.py.
             '/hopper/gate_cmd@std_msgs/msg/Float64]gz.msgs.Double',
         ],
@@ -203,6 +217,11 @@ def generate_launch_description():
         DeclareLaunchArgument('yaw', default_value='1.298'),
         DeclareLaunchArgument('route_markers', default_value='true'),
         DeclareLaunchArgument('sand', default_value='false'),
+        DeclareLaunchArgument('model', default_value='rover'),
+        DeclareLaunchArgument('gate_side', default_value='front'),
+        DeclareLaunchArgument('gate_stroke', default_value=''),
+        DeclareLaunchArgument('gate_jambs', default_value='true'),
+        DeclareLaunchArgument('gate_open_top', default_value='152.1'),
         resource_path,
         gazebo_gui,
         gazebo_headless,

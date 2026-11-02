@@ -78,6 +78,9 @@ from tf2_msgs.msg import TFMessage
 # ---- geometry ---------------------------------------------------------------
 HALF_WIDTH = 0.43        # track/2 + wheel_w/2; the wheels stick out past the body
 CIRCUMSCRIBED = 0.675    # sqrt((wheelbase/2 + wheel_r)^2 + HALF_WIDTH^2)
+# --model cac_bot (urdf/cac_bot.urdf.xacro): wheels out to y -0.258, and the
+# farthest point from base_footprint is the stowed bucket tip, (0.47, 0.15).
+SIZES = {'rover': (0.43, 0.675), 'cac_bot': (0.26, 0.50)}
 MARGIN_STRAIGHT = 0.12
 MARGIN_TURN = 0.10
 EDGE_MARGIN = 0.15
@@ -357,11 +360,15 @@ class MappingTour(Node):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument('--model', default='rover', choices=sorted(SIZES),
+                    help='which urdf/<model>.urdf.xacro: sets the clearances')
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--unstick', action='store_true',
                     help='reverse away from the nearest obstacle and exit')
     ap.add_argument('--track', default='/tmp/mapping_tour_track.csv')
     args = ap.parse_args()
+    global HALF_WIDTH, CIRCUMSCRIBED
+    HALF_WIDTH, CIRCUMSCRIBED = SIZES[args.model]
 
     if args.dry_run:
         v = check_route((-3.5, 0.0), WAYPOINTS)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Spawn a pile of sand CUBES for the 2-DOF loader, each cube its own model.
+Spawn a pile of sand CUBES for the loader, each cube its own model.
 
     python3 scripts/spawn_cubes.py                    # after sim.launch.py is up
     python3 scripts/spawn_cubes.py --remove

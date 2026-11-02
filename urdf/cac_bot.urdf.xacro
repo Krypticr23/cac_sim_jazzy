@@ -1,0 +1,759 @@
+<?xml version="1.0"?>
+<!--
+  CAC_Bot, the team's Fusion 360 model (~/Desktop/CAC_Bot.zip, "main_Export_V3"),
+  rebuilt for this sim. Selected with `model:=cac_bot` on sim.launch.py; the
+  older stand-in, urdf/rover.urdf.xacro, is still the default.
+
+  WHAT IS TAKEN FROM THE CAD, AND WHAT IS NOT
+  ===========================================
+  Taken as exported: every visual (the STLs in meshes/cac_bot), every joint
+  position, axis and limit, and the CoM and inertia SHAPE of each link.
+
+  Changed on purpose:
+    * FRAME. Fusion exports with +y forward and the wheel axles along x. ROS
+      wants x forward (REP-103), and the diff-drive, Nav2 and RTAB-Map setups all
+      assume it, so each link frame here is the CAD frame turned yaw -90 deg:
+          x_ros = y_cad,   y_ros = -x_cad,   z_ros = z_cad
+      Meshes and inertia tensors keep their CAD axes and carry rpy 0 0 -pi/2.
+      CAD-frame numbers below are millimetres, so they can be checked against
+      Fusion directly; the cad_* macros do the conversion.
+    * MASS. The export totals 260 kg (base 186.8, wheels 4 x 14.1, arm 16.6),
+      which is solid steel: a solid 0.169 x 0.08 m wheel of 14.1 kg has a
+      density of 7850. The rulebook limit is 80 kg. Masses here are estimates
+      for the real build (body_mass etc. below) and each CAD inertia tensor is
+      scaled by the same ratio as its mass. SET THESE FROM THE SCALE.
+    * COLLISIONS are boxes fitted to the CAD faces, not the meshes. The hopper
+      and bucket are concave and thin-walled, and DART's trimesh contact lets
+      the 0.10 m cubes through or wedges them. Wheels collide as cylinders so
+      they roll cleanly.
+    * Names. Joints and topics keep rover.urdf.xacro's names (front_left_joint,
+      loader_lift_joint, hopper_gate_joint, arm/lift_cmd, hopper/gate_cmd...) so
+      the launch files and bridge work unchanged.
+
+  Not in the CAD and added here: the sensor mast (RealSense, RPLidar), IMU and
+  E-stop; see their sections.
+
+  Envelope (rulebook 1.5 x 0.75 x 1.0 m stowed, 80 kg): 0.51 m across the
+  wheels, about 0.70 m long stowed with the arm at -1.45, 0.94 m to the
+  lidar top. Inside on every side, unlike the stand-in (0.86 m wide).
+
+  Sensor-budget rules (one camera, no magnetometer, no GPS, no ultrasonic,
+  no bump sensors) are the same as for rover.urdf.xacro; see its header.
+-->
+<robot name="cac_rover" xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <xacro:arg name="lidar_tilt_deg" default="17"/>
+  <!-- Which end of the hopper the gate is in. "front" (default) is the CAD as
+       drawn (main_Export_V3) and the team's frame (confirmed 2026-10-26 from a
+       SolidWorks screenshot: opening in the front face, floor running down to
+       it from the top rear). "rear" is a WHAT-IF that is not the real design:
+       the floor turned round and the slider moved to the rear wall, with an
+       opening as wide as the hopper; see "rear gate" below. -->
+  <xacro:arg name="gate_side" default="front"/>
+  <!-- Gate slider stroke, m. Empty means the default for gate_side: 0.18 at
+       the rear, 0.13 at the front (the CAD, which does not pass a 0.10 m cube;
+       see the front gate section). sim.launch.py model:=cac_bot gate_stroke:=0.16 -->
+  <xacro:arg name="gate_stroke" default=""/>
+  <!-- Front gate only. gate_jambs:=false, WHAT-IF ONLY: the gate opening as
+       wide as the hopper (300 mm) instead of the CAD's 220 mm, with the 40 mm
+       jambs either side gone from the collision (the meshes still show them).
+       See the front gate section for why. -->
+  <xacro:arg name="gate_jambs" default="true"/>
+  <!-- Front gate only. Top of the cut-out in the front wall, CAD mm above the
+       box bottom; 152.1 is the CAD. Past a stroke of (top - 12.1) mm the gate
+       plate is clear of the cut-out and THIS sets the clearance over the floor,
+       so a longer stroke alone gains nothing (0.14 m with the CAD cut-out).
+       WHAT-IF ONLY above 152.1: the meshes still draw the CAD wall and gate. -->
+  <xacro:arg name="gate_open_top" default="152.1"/>
+  <xacro:property name="gate_side" value="$(arg gate_side)"/>
+  <xacro:if value="${gate_side not in ('rear', 'front')}">
+    <xacro:ERROR_gate_side_must_be_rear_or_front/>
+  </xacro:if>
+  <xacro:property name="rear_gate" value="${gate_side == 'rear'}"/>
+  <xacro:property name="gate_top" value="${float('$(arg gate_open_top)')}"/>
+  <xacro:property name="gate_stroke"
+                  value="${float('$(arg gate_stroke)') if '$(arg gate_stroke)' else (0.18 if rear_gate else 0.13)}"/>
+
+  <xacro:property name="mesh_dir" value="file://$(find cac_sim)/meshes/cac_bot"/>
+  <xacro:property name="cad_yaw" value="${-pi/2}"/>
+
+  <!-- ================= masses (estimates; see header) ================= -->
+  <xacro:property name="body_mass"  value="30.0"/>  <!-- frame, panels, battery, compute -->
+  <xacro:property name="wheel_mass" value="1.2"/>
+  <xacro:property name="arm_mass"   value="3.0"/>   <!-- arm plates + welded bucket -->
+  <xacro:property name="gate_mass"  value="0.758"/> <!-- as exported: plausible for the plate -->
+  <xacro:property name="cad_body_mass" value="186.82623333118536"/>
+  <xacro:property name="cad_arm_mass"  value="16.636396660743536"/>
+
+  <!-- ================= wheels, from the CAD =================
+       Wheel centres: axle face +- 35.07 mm (the exported wheel CoM offset).
+       Radius and width from the wheel STL's extents (169 x 80 mm). -->
+  <xacro:property name="wheel_r" value="0.0845"/>
+  <xacro:property name="wheel_w" value="0.080"/>
+  <xacro:property name="wheel_mu" value="0.9"/>     <!-- isotropic; see rover.urdf.xacro -->
+  <xacro:property name="axle_z" value="-0.0655"/>   <!-- base_link z -->
+  <xacro:property name="front_x" value="0.145689"/>
+  <xacro:property name="rear_x" value="-0.154311"/>
+  <xacro:property name="left_y" value="0.208682"/>
+  <xacro:property name="right_y" value="-0.217706"/>
+  <xacro:property name="track" value="${left_y - right_y}"/>       <!-- 0.426 -->
+  <xacro:property name="base_h" value="${wheel_r - axle_z}"/>       <!-- base_link above ground, 0.150 -->
+
+  <material name="cad_silver"><color rgba="0.70 0.72 0.75 1"/></material>
+  <material name="arm_orange"><color rgba="0.85 0.45 0.10 1"/></material>
+  <material name="gate_blue"><color rgba="0.20 0.40 0.85 1"/></material>
+  <material name="wheel_black"><color rgba="0.08 0.08 0.08 1"/></material>
+  <material name="extrusion"><color rgba="0.55 0.57 0.60 1"/></material>
+  <material name="sensor_yellow"><color rgba="0.90 0.75 0.10 1"/></material>
+  <material name="estop_red"><color rgba="0.85 0.05 0.05 1"/></material>
+
+  <!-- ================= CAD-frame collision helpers =================
+       All arguments in CAD millimetres. (ox, oy, oz) is the link origin in the
+       CAD frame, so a box is placed relative to its own link.
+
+       cad_box: axis-aligned box from its min/max corners.
+       cad_slab: a plate in the CAD y-z plane (these parts are all extruded
+       along x). One face runs along the segment (y0, z0) -> (y1, z1); the plate
+       is t thick on the LEFT of that direction for side 1, the right for -1. -->
+  <xacro:macro name="cad_box" params="x0 x1 y0 y1 z0 z1 ox:=0 oy:=0 oz:=0 vis:=0 mat:=cad_silver">
+    <collision>
+      <origin xyz="${((y0 + y1)/2 - oy)/1000} ${-((x0 + x1)/2 - ox)/1000} ${((z0 + z1)/2 - oz)/1000}"/>
+      <geometry><box size="${(y1 - y0)/1000} ${(x1 - x0)/1000} ${(z1 - z0)/1000}"/></geometry>
+    </collision>
+    <xacro:if value="${vis}">
+      <visual>
+        <origin xyz="${((y0 + y1)/2 - oy)/1000} ${-((x0 + x1)/2 - ox)/1000} ${((z0 + z1)/2 - oz)/1000}"/>
+        <geometry><box size="${(y1 - y0)/1000} ${(x1 - x0)/1000} ${(z1 - z0)/1000}"/></geometry>
+        <material name="${mat}"/>
+      </visual>
+    </xacro:if>
+  </xacro:macro>
+  <xacro:macro name="cad_slab" params="x0 x1 y0 z0 y1 z1 t side ox:=0 oy:=0 oz:=0 vis:=0">
+    <xacro:property name="L" value="${sqrt((y1 - y0)**2 + (z1 - z0)**2)}"/>
+    <xacro:property name="ny" value="${-(z1 - z0)/L*side}"/>
+    <xacro:property name="nz" value="${(y1 - y0)/L*side}"/>
+    <collision>
+      <origin xyz="${((y0 + y1)/2 + ny*t/2 - oy)/1000} ${-((x0 + x1)/2 - ox)/1000} ${((z0 + z1)/2 + nz*t/2 - oz)/1000}"
+              rpy="0 ${-atan2(z1 - z0, y1 - y0)} 0"/>
+      <geometry><box size="${L/1000} ${(x1 - x0)/1000} ${t/1000}"/></geometry>
+    </collision>
+    <xacro:if value="${vis}">
+      <visual>
+        <origin xyz="${((y0 + y1)/2 + ny*t/2 - oy)/1000} ${-((x0 + x1)/2 - ox)/1000} ${((z0 + z1)/2 + nz*t/2 - oz)/1000}"
+                rpy="0 ${-atan2(z1 - z0, y1 - y0)} 0"/>
+        <geometry><box size="${L/1000} ${(x1 - x0)/1000} ${t/1000}"/></geometry>
+        <material name="cad_silver"/>
+      </visual>
+    </xacro:if>
+  </xacro:macro>
+
+  <!-- ================= base ================= -->
+  <link name="base_footprint"/>
+
+  <!-- base_link is the CAD origin: the floor of the hopper box, 0.15 m up,
+       about 5 mm left of and 20 mm ahead of the wheel-pattern centre. -->
+  <joint name="base_joint" type="fixed">
+    <parent link="base_footprint"/>
+    <child link="base_link"/>
+    <origin xyz="0 0 ${base_h}" rpy="0 0 0"/>
+  </joint>
+
+  <!-- Skid-steer pivot point; Nav2 steers it (config/nav2_rover.yaml) and
+       loader_mission.py's PIVOT_X must match (it is still the stand-in's 0.30).
+       MEASURED 2026-10-23, ground truth, least-squares fixed point of five
+       turns in place at +-0.5/0.9 rad/s, arm stowed: 0.022-0.051 m ahead of
+       base_footprint (and 0.02-0.07 left, which moves between repeats, so slip
+       rather than geometry). One more turn at the dig pose: 0.044. Wheelbase
+       0.30 < track 0.43, so it pivots near the middle, unlike the stand-in.
+       Yaw reached 57-67% of command (stand-in 48-57%), footprint drift
+       0.04-0.17 m per ~200 deg. -->
+  <xacro:property name="pivot_x" value="0.035"/>
+  <link name="pivot_link"/>
+  <joint name="pivot_joint" type="fixed">
+    <parent link="base_footprint"/>
+    <child link="pivot_link"/>
+    <origin xyz="${pivot_x} 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <!-- The hopper box: outer 346 x 400 x 240 mm, 23 mm side walls, a floor
+       pitched 35 deg running DOWN to the front, where a 220 x 128 mm opening
+       in the front wall is closed by the sliding gate. Underneath: four axle
+       blocks; in front, two lugs carrying the arm pivot. -->
+  <link name="base_link">
+    <inertial>
+      <!-- CAD CoM (4.5, -42.9, 97.8) mm, tensor in CAD axes -->
+      <origin xyz="-0.04286 -0.00451 0.09777" rpy="0 0 ${cad_yaw}"/>
+      <mass value="${body_mass}"/>
+      <xacro:property name="kb" value="${body_mass/cad_body_mass}"/>
+      <inertia ixx="${3.066856*kb}" iyy="${2.98986*kb}" izz="${4.31764*kb}"
+               ixy="0" iyz="${0.366762*kb}" ixz="0"/>
+    </inertial>
+    <!-- The rear-gate body is not in the CAD, so it is drawn from its
+         collision boxes (vis=1) instead of base_link.stl. -->
+    <xacro:property name="v" value="${1 if rear_gate else 0}"/>
+    <xacro:unless value="${rear_gate}">
+      <visual>
+        <origin xyz="0 0 0" rpy="0 0 ${cad_yaw}"/>
+        <geometry><mesh filename="${mesh_dir}/base_link.stl" scale="0.001 0.001 0.001"/></geometry>
+        <material name="cad_silver"/>
+      </visual>
+    </xacro:unless>
+
+    <!-- side walls, full length and height -->
+    <xacro:cad_box x0="-168.6" x1="-145.6" y0="-204.3" y1="195.7" z0="0" z1="240" vis="${v}"/>
+    <xacro:cad_box x0="154.6"  x1="177.6"  y0="-204.3" y1="195.7" z0="0" z1="240" vis="${v}"/>
+    <xacro:unless value="${rear_gate}">
+    <!-- rear block, closed top behind the hopper mouth -->
+    <xacro:cad_box x0="-145.6" x1="154.6" y0="-204.3" y1="-113.3" z0="0" z1="240"/>
+    <!-- hopper floor: top face from the front wall (192.7, 24.3) up to the rear
+         block (-113.3, 240), 10 mm plate under it -->
+    <xacro:cad_slab x0="-145.6" x1="154.6" y0="192.7" z0="24.3" y1="-113.3" z1="240" t="10" side="1"/>
+    <!-- front wall around the gate opening (x -105.5..114.5, z up to 152.1).
+         Modelled 6 mm, inward of the outer face; the CAD sheet is 3 mm. -->
+    <xacro:if value="$(arg gate_jambs)">
+      <xacro:cad_box x0="-145.6" x1="-105.5" y0="189.7" y1="195.7" z0="0"     z1="240"/>
+      <xacro:cad_box x0="114.5"  x1="154.6"  y0="189.7" y1="195.7" z0="0"     z1="240"/>
+      <xacro:cad_box x0="-105.5" x1="114.5"  y0="189.7" y1="195.7" z0="${gate_top}" z1="240"/>
+    </xacro:if>
+    <xacro:unless value="$(arg gate_jambs)">
+      <xacro:cad_box x0="-145.6" x1="154.6"  y0="189.7" y1="195.7" z0="${gate_top}" z1="240"/>
+    </xacro:unless>
+    <!-- front top lip -->
+    <xacro:cad_box x0="-145.6" x1="154.6" y0="175.6" y1="189.7" z0="219.9" z1="240"/>
+    </xacro:unless>
+    <xacro:if value="${rear_gate}">
+    <!-- REAR GATE (what-if, not the team's design): the same box with the floor turned round.
+         No rear block; the floor runs from the top of the front wall
+         (189.7, 240) DOWN to the rear wall (-198.3, 24.3), 29 deg, 10 mm plate
+         under it, so the bucket pours onto its high end and the load runs
+         back. The space under the high front end replaces the rear block for
+         the electronics. Rear wall 6 mm, open from the box bottom to z 190
+         across the full 300 mm inside: no jambs, which is what stopped the
+         front gate (cubes ride the side walls; see the front gate section). -->
+    <xacro:cad_slab x0="-145.6" x1="154.6" y0="-198.3" z0="24.3" y1="189.7" z1="240" t="10" side="-1" vis="1"/>
+    <xacro:cad_box x0="-145.6" x1="154.6" y0="189.7" y1="195.7" z0="0" z1="240" vis="1"/>
+    <xacro:cad_box x0="-145.6" x1="154.6" y0="-204.3" y1="-198.3" z0="190" z1="240" vis="1"/>
+    </xacro:if>
+    <!-- box bottom -->
+    <xacro:cad_box x0="-168.6" x1="177.6" y0="-204.3" y1="195.7" z0="0" z1="6" vis="${v}"/>
+    <!-- under the box: four 20 x 50 x 85 axle blocks, nothing else, so the box
+         bottom has 0.15 m of ground clearance between the wheels -->
+    <xacro:cad_box x0="-168.6" x1="-148.6" y0="-179.3" y1="-129.3" z0="-85" z1="0" vis="${v}"/>
+    <xacro:cad_box x0="157.6"  x1="177.6"  y0="-179.3" y1="-129.3" z0="-85" z1="0" vis="${v}"/>
+    <xacro:cad_box x0="-168.6" x1="-148.6" y0="120.7"  y1="170.7"  z0="-85" z1="0" vis="${v}"/>
+    <xacro:cad_box x0="157.6"  x1="177.6"  y0="120.7"  y1="170.7"  z0="-85" z1="0" vis="${v}"/>
+    <!-- two lugs off the front face carrying the arm pivot (y 215.7, z 40),
+         outboard of the gate opening -->
+    <xacro:cad_box x0="-168.6" x1="-148.6" y0="195.7" y1="235.7" z0="0" z1="60" vis="${v}"/>
+    <xacro:cad_box x0="157.6"  x1="177.6"  y0="195.7" y1="235.7" z0="0" z1="60" vis="${v}"/>
+
+    <!-- E-stop and energy logger, rear top corner (not in the CAD; rulebook
+         E-STOP 2: unobstructed, min 40 mm; logger at the highest practical spot).
+         With the rear gate there is no rear block to sit on, so they go on the
+         tops of the side walls, clear of the rising gate plate. -->
+    <xacro:property name="estop_y" value="${0.165 if rear_gate else 0.06}"/>
+    <visual>
+      <origin xyz="-0.17 ${estop_y} 0.255"/>
+      <geometry><cylinder radius="0.025" length="0.03"/></geometry>
+      <material name="estop_red"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.17 ${-estop_y} 0.265"/>
+      <geometry><box size="0.05 0.08 0.05"/></geometry>
+      <material name="sensor_yellow"/>
+    </visual>
+  </link>
+
+  <!-- low mu for the hopper liner, as on the stand-in -->
+  <gazebo reference="base_link">
+    <mu1>0.2</mu1>
+    <mu2>0.2</mu2>
+  </gazebo>
+
+  <!-- ================= wheels ================= -->
+  <xacro:macro name="wheel" params="name mesh x y">
+    <link name="${name}_link">
+      <inertial>
+        <mass value="${wheel_mass}"/>
+        <inertia
+          ixx="${wheel_mass*(3*wheel_r*wheel_r + wheel_w*wheel_w)/12.0}" ixy="0" ixz="0"
+          iyy="${wheel_mass*wheel_r*wheel_r/2.0}" iyz="0"
+          izz="${wheel_mass*(3*wheel_r*wheel_r + wheel_w*wheel_w)/12.0}"/>
+      </inertial>
+      <!-- Deliberately unnamed: sdformat attaches the <gazebo reference> mu
+           only to the default-named collision. See rover.urdf.xacro. -->
+      <collision>
+        <origin rpy="1.5708 0 0"/>
+        <geometry><cylinder radius="${wheel_r}" length="${wheel_w}"/></geometry>
+      </collision>
+      <!-- The wheel STLs sit at their place in the CAD assembly, so the mesh
+           origin is the wheel centre's CAD position, negated and turned. -->
+      <visual name="${name}_visual">
+        <origin xyz="${-x} ${-y} ${-axle_z}" rpy="0 0 ${cad_yaw}"/>
+        <geometry><mesh filename="${mesh_dir}/${mesh}.stl" scale="0.001 0.001 0.001"/></geometry>
+        <material name="wheel_black"/>
+      </visual>
+    </link>
+
+    <joint name="${name}_joint" type="continuous">
+      <parent link="base_link"/>
+      <child link="${name}_link"/>
+      <origin xyz="${x} ${y} ${axle_z}"/>
+      <!-- All four on +y, as DiffDrive expects. The CAD mirrors the axes per
+           side ("Revolute 8".."11", +-x), which is the same thing for a
+           continuous joint driven by velocity. -->
+      <axis xyz="0 1 0"/>
+    </joint>
+
+    <gazebo reference="${name}_link">
+      <mu1>${wheel_mu}</mu1>
+      <mu2>${wheel_mu}</mu2>
+    </gazebo>
+  </xacro:macro>
+
+  <!-- CAD names: Wheels_1 front right, Wheels__1__1 rear right,
+       Wheels__3__1 front left, Wheels__2__1 rear left -->
+  <xacro:wheel name="front_left"  mesh="Wheels__3__1" x="${front_x}" y="${left_y}"/>
+  <xacro:wheel name="front_right" mesh="Wheels_1"     x="${front_x}" y="${right_y}"/>
+  <xacro:wheel name="rear_left"   mesh="Wheels__2__1" x="${rear_x}"  y="${left_y}"/>
+  <xacro:wheel name="rear_right"  mesh="Wheels__1__1" x="${rear_x}"  y="${right_y}"/>
+
+  <!-- ================= loader arm ("Revolute 14") =================
+       Two side plates (25-35 mm, outside the hopper walls) pivoting on the
+       front beam, a cross beam, and a toothed dustpan bucket WELDED to them:
+       one joint, no bucket joint. Same convention as the stand-in's
+       loader_lift_joint: axis +y, negative LIFTS. The CAD joint is 0..2.4086
+       about CAD +x, which is ROS -y, so here it is -2.4086..0.
+
+       q = 0 is the dig pose as exported: plates 30 deg below horizontal, the
+       bucket floor pitched 5 deg lip-down with its underside 4-16 mm BELOW
+       grade. q = -2.41 swings it 138 deg up and back to pour over the front lip
+       into the hopper. Bucket inside: 290 wide, floor ~90 deep to the lip,
+       back wall ~140 high, open front edge sloping from wall top to teeth.
+
+       Bitmask 0x02 as on the stand-in: collides with the cubes (0x03), passes
+       through the terrain (0x01), so the floor can run under grade. -->
+  <xacro:property name="lift_x" value="0.215689"/>   <!-- CAD pivot y -->
+  <xacro:property name="lift_z" value="0.040"/>      <!-- CAD pivot z; 0.19 m above ground -->
+  <xacro:property name="cad_piv_y" value="215.689"/>
+  <xacro:property name="cad_piv_z" value="40"/>
+
+  <joint name="loader_lift_joint" type="revolute">
+    <parent link="base_link"/>
+    <child link="lift_arm_link"/>
+    <origin xyz="${lift_x} 0 ${lift_z}"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.408554" upper="0" effort="150" velocity="1.5"/>
+    <dynamics damping="1.0" friction="0.3"/>
+  </joint>
+
+  <link name="lift_arm_link">
+    <inertial>
+      <!-- CAD CoM (11.6, 438.1, -82.3) mm; pivot at (x, 215.7, 40) -->
+      <origin xyz="0.22240 -0.01161 -0.12227" rpy="0 0 ${cad_yaw}"/>
+      <mass value="${arm_mass}"/>
+      <xacro:property name="ka" value="${arm_mass/cad_arm_mass}"/>
+      <inertia ixx="${0.176616*ka}" iyy="${0.379914*ka}" izz="${0.458546*ka}"
+               ixy="${0.017252*ka}" iyz="${0.0672*ka}" ixz="${-0.00879*ka}"/>
+    </inertial>
+    <visual>
+      <origin xyz="${-lift_x} 0 ${-lift_z}" rpy="0 0 ${cad_yaw}"/>
+      <geometry><mesh filename="${mesh_dir}/Arm_1.stl" scale="0.001 0.001 0.001"/></geometry>
+      <material name="arm_orange"/>
+    </visual>
+
+    <!-- side plates: lower edge (193.9, 32.3) -> (484.1, -135.2), 35 thick -->
+    <xacro:cad_slab x0="-202.4" x1="-177.4" y0="193.9" z0="32.3" y1="484.1" z1="-135.2" t="35" side="1"
+                    oy="${cad_piv_y}" oz="${cad_piv_z}"/>
+    <xacro:cad_slab x0="177.6"  x1="212.6"  y0="193.9" z0="32.3" y1="484.1" z1="-135.2" t="35" side="1"
+                    oy="${cad_piv_y}" oz="${cad_piv_z}"/>
+    <!-- cross beam behind the bucket -->
+    <xacro:cad_slab x0="-177.4" x1="177.6" y0="419.1" z0="-97.6" y1="484.1" z1="-135.1" t="35" side="1"
+                    oy="${cad_piv_y}" oz="${cad_piv_z}"/>
+    <!-- bucket floor (top face, 10 mm) and the bevelled lip to the teeth -->
+    <xacro:cad_slab x0="-145" x1="145" y0="489" z0="-144.9" y1="578.7" z1="-151.9" t="10" side="-1"
+                    oy="${cad_piv_y}" oz="${cad_piv_z}"/>
+    <xacro:cad_slab x0="-145" x1="145" y0="578.7" z0="-151.9" y1="623" z1="-164.8" t="6" side="-1"
+                    oy="${cad_piv_y}" oz="${cad_piv_z}"/>
+    <!-- heel, the curve from back wall to floor as one chord -->
+    <xacro:cad_slab x0="-145" x1="145" y0="458" z0="-100" y1="489" z1="-144.9" t="10" side="-1"
+                    oy="${cad_piv_y}" oz="${cad_piv_z}"/>
+    <!-- back wall, leaning 20 deg forward at the top -->
+    <xacro:cad_slab x0="-145" x1="145" y0="460.4" z0="-94.2" y1="490.6" z1="-9.9" t="10" side="1"
+                    oy="${cad_piv_y}" oz="${cad_piv_z}"/>
+    <!-- side walls: one slab along the sloping open edge, teeth (623, -165) to
+         wall top (490.6, -9.9), deep enough to reach the heel. Its far corner
+         pokes ~65 mm under the floor, outside the bucket, where only terrain is. -->
+    <xacro:cad_slab x0="-154.9" x1="-145" y0="623" z0="-165" y1="490.6" z1="-9.9" t="103" side="1"
+                    oy="${cad_piv_y}" oz="${cad_piv_z}"/>
+    <xacro:cad_slab x0="145" x1="155.1" y0="623" z0="-165" y1="490.6" z1="-9.9" t="103" side="1"
+                    oy="${cad_piv_y}" oz="${cad_piv_z}"/>
+  </link>
+
+  <gazebo reference="lift_arm_link">
+    <mu1>0.9</mu1>
+    <mu2>0.9</mu2>
+    <collision><surface><contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
+  </gazebo>
+
+  <!-- ================= front gate ("Slider 13") =================
+       A 6 mm plate on the outside of the front wall, sliding UP 0..0.13 m. Shut
+       it covers the opening; open, its lower edge is at z 142 and the load runs
+       down the 35 deg floor and out of the FRONT, under the raised arm.
+       PRISMATIC, metres: loader_mission.py's GATE_OPEN = 1.40 (rad, the
+       stand-in's hinged rear gate) just drives this into its 0.13 limit.
+
+       AS DRAWN IT DOES NOT PASS A 0.10 m CUBE. Measured 2026-10-23: 6 cubes
+       dropped in, all 6 held (good), gate opened to 0.13, all 6 stayed. A cube
+       lying on the 35 deg floor stands 0.1/cos 35 = 0.122 m tall in the gate's
+       vertical plane, and the open gate's lower edge leaves 0.118 above the
+       floor; the front cube wedges its top edge under it. With the limit
+       raised to 0.16 for the test the front cube ran straight out (1 of 6 in
+       10 s), and the one beside it then caught on the jamb: the opening is
+       220 mm wide, the hopper holds two abreast.
+       2026-10-24, 6 cubes, gate open, creeping back in steps with an agitate
+       (yaw wiggle + reverse jerk, loader_mission.Loader.agitate) per step:
+           stroke 0.13 (CAD)   0 of 6 out, agitated or not
+           stroke 0.14         6 of 6 in 3 steps
+           stroke 0.16         6 of 6 in 4 steps (1 of 6 without agitating)
+       At 0.14 the gate's lower edge (z 152) clears the top of the wall
+       opening, which then sets the clearance: 128 mm against the 122 needed.
+       So the CAD gate wants at least 10 mm more stroke.
+       That was cubes dropped in near the middle. POURED by the bucket they
+       sit two abreast against the side walls (y +-0.10), each overlapping a
+       40 mm jamb, and stroke alone is not enough. Full competition runs,
+       2 cycles, competition_mission.py, model cac_bot (2026-10-24):
+           as drawn (0.13, jambs)              0 cubes in the berm target
+           0.14 / 0.16 stroke, jambs           1-6, most of each load stuck
+           0.14 stroke, gate_jambs:=false      10 (6 + 7 carried; cycle 2
+                                               stopped at the target edge)
+       So the CAD needs BOTH: >= 0.14 m of stroke and an opening as wide as
+       the hopper (or guides that funnel the load off the side walls). Real
+       sand is not cubes, but the margins are thin either way. -->
+  <xacro:unless value="${rear_gate}">
+  <joint name="hopper_gate_joint" type="prismatic">
+    <parent link="base_link"/>
+    <child link="gate_link"/>
+    <origin xyz="0.197189 -0.117012 0.082136"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="0" upper="${gate_stroke}" effort="100" velocity="0.3"/>
+    <dynamics damping="5.0" friction="0.5"/>
+  </joint>
+  <link name="gate_link">
+    <inertial>
+      <origin xyz="0.0000655 0.1125 0" rpy="0 0 ${cad_yaw}"/>
+      <mass value="${gate_mass}"/>
+      <inertia ixx="0.001239" iyy="0.004368" izz="0.00313" ixy="0" iyz="0" ixz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="-0.197189 0.117012 -0.082136" rpy="0 0 ${cad_yaw}"/>
+      <geometry><mesh filename="${mesh_dir}/Gate_1.stl" scale="0.001 0.001 0.001"/></geometry>
+      <material name="gate_blue"/>
+    </visual>
+    <xacro:if value="$(arg gate_jambs)">
+      <xacro:cad_box x0="-108" x1="117" y0="195.7" y1="201.7" z0="12.1" z1="${gate_top}"
+                     ox="117.012" oy="197.189" oz="82.136"/>
+    </xacro:if>
+    <xacro:unless value="$(arg gate_jambs)">
+      <xacro:cad_box x0="-148" x1="157" y0="195.7" y1="201.7" z0="12.1" z1="${gate_top}"
+                     ox="117.012" oy="197.189" oz="82.136"/>
+    </xacro:unless>
+  </link>
+  </xacro:unless>
+
+  <!-- ================= rear gate (what-if, not the team's design) =================
+       gate_side:=rear only. The same slider idea as the CAD's front
+       gate, moved to the outside of the rear wall: a 6 mm plate covering the
+       full-width opening (z 12-192), sliding UP gate_stroke (0.18). Open, its
+       lower edge is at z 192, 168 mm over the floor's low end, against the
+       ~0.14 m a 0.10 m cube on a 29 deg floor needs. The rover backs onto the
+       berm and the load runs out behind it, as on the stand-in. These are
+       starting numbers for the CAD; set the real ones from it. -->
+  <xacro:if value="${rear_gate}">
+  <joint name="hopper_gate_joint" type="prismatic">
+    <parent link="base_link"/>
+    <child link="gate_link"/>
+    <origin xyz="-0.2073 -0.0045 0.10205"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="0" upper="${gate_stroke}" effort="100" velocity="0.3"/>
+    <dynamics damping="5.0" friction="0.5"/>
+  </joint>
+  <link name="gate_link">
+    <inertial>
+      <mass value="${gate_mass}"/>
+      <!-- 6 x 305 x 180 mm plate -->
+      <inertia ixx="0.00792" iyy="0.00205" izz="0.00588" ixy="0" iyz="0" ixz="0"/>
+    </inertial>
+    <xacro:cad_box x0="-148" x1="157" y0="-210.3" y1="-204.3" z0="12.1" z1="192"
+                   ox="4.5" oy="-207.3" oz="102.05" vis="1" mat="gate_blue"/>
+  </link>
+  </xacro:if>
+
+  <!-- ================= sensor mast (not in the CAD) =================
+       Off the FRONT-RIGHT corner, as on the stand-in, ahead of the front-right
+       wheel and just outside the arm's right plate (plate y -0.178..-0.213,
+       mast -0.220..-0.250). Its bracket runs back to the right pivot lug BELOW
+       the pivot, the one sector the plates never sweep (they cover -30 deg to
+       +108 deg about it). Heights above ground match the stand-in:
+       RealSense 0.80 m, RPLidar 0.90 m. Settle the real mount from the CAD. -->
+  <xacro:property name="mast_x" value="0.255"/>
+  <xacro:property name="mast_y" value="-0.235"/>
+  <xacro:property name="mast_z0" value="-0.06"/>              <!-- base_link z -->
+  <xacro:property name="mast_top" value="${0.94 - base_h}"/>  <!-- base_link z; 0.94 m above ground -->
+  <xacro:property name="cam_pitch" value="0.35"/>
+
+  <link name="mast_link">
+    <inertial>
+      <origin xyz="0 0 ${(mast_z0 + mast_top)/2}"/>
+      <mass value="1.0"/>
+      <inertia ixx="0.06" ixy="0" ixz="0" iyy="0.06" iyz="0" izz="0.001"/>
+    </inertial>
+    <collision>
+      <origin xyz="0 0 ${(mast_z0 + mast_top)/2}"/>
+      <geometry><box size="0.03 0.03 ${mast_top - mast_z0}"/></geometry>
+    </collision>
+    <visual>
+      <origin xyz="0 0 ${(mast_z0 + mast_top)/2}"/>
+      <geometry><box size="0.03 0.03 ${mast_top - mast_z0}"/></geometry>
+      <material name="extrusion"/>
+    </visual>
+    <!-- bracket to the bottom of the right pivot lug (0.225, -0.168, 0.005) -->
+    <visual>
+      <origin xyz="-0.015 0.0335 0.005" rpy="0 0 1.99"/>
+      <geometry><box size="0.073 0.02 0.02"/></geometry>
+      <material name="extrusion"/>
+    </visual>
+  </link>
+  <joint name="mast_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="mast_link"/>
+    <origin xyz="${mast_x} ${mast_y} 0"/>
+  </joint>
+
+  <link name="camera_link">
+    <inertial>
+      <mass value="0.15"/>
+      <inertia ixx="1e-4" ixy="0" ixz="0" iyy="1e-4" iyz="0" izz="1e-4"/>
+    </inertial>
+    <visual name="camera_visual">
+      <geometry><box size="0.03 0.13 0.03"/></geometry>
+      <material name="sensor_yellow"/>
+    </visual>
+  </link>
+  <joint name="camera_joint" type="fixed">
+    <parent link="mast_link"/>
+    <child link="camera_link"/>
+    <origin xyz="0.03 0 ${mast_top - 0.14}" rpy="0 ${cam_pitch} 0"/>
+  </joint>
+
+  <link name="camera_optical_frame"/>
+  <joint name="camera_optical_joint" type="fixed">
+    <parent link="camera_link"/>
+    <child link="camera_optical_frame"/>
+    <origin xyz="0 0 0" rpy="-1.5708 0 -1.5708"/>
+  </joint>
+
+  <xacro:property name="lidar_z" value="${0.90 - base_h}"/>   <!-- base_link z -->
+  <xacro:property name="lidar_tilt" value="${radians(float($(arg lidar_tilt_deg)))}"/>
+  <link name="lidar_link">
+    <inertial>
+      <mass value="0.19"/>
+      <inertia ixx="1e-4" ixy="0" ixz="0" iyy="1e-4" iyz="0" izz="1e-4"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 -0.015"/>
+      <geometry><cylinder radius="0.038" length="0.04"/></geometry>
+      <material name="wheel_black"/>
+    </visual>
+  </link>
+  <joint name="lidar_joint" type="fixed">
+    <parent link="mast_link"/>
+    <child link="lidar_link"/>
+    <origin xyz="0.03 0 ${lidar_z}" rpy="0 ${lidar_tilt} 0"/>
+  </joint>
+
+  <link name="imu_link">
+    <inertial>
+      <mass value="0.02"/>
+      <inertia ixx="1e-6" ixy="0" ixz="0" iyy="1e-6" iyz="0" izz="1e-6"/>
+    </inertial>
+  </link>
+  <joint name="imu_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="imu_link"/>
+    <origin xyz="0 0 0.02"/>
+  </joint>
+
+  <!-- ================= Gazebo sensors and plugins =================
+       Sensors are rover.urdf.xacro's, unchanged; its comments explain the
+       numbers (RealSense intrinsics, RPLidar class, magnetometer-free IMU). -->
+  <gazebo reference="camera_link">
+    <sensor name="rgbd_camera" type="rgbd_camera">
+      <update_rate>15</update_rate>
+      <always_on>true</always_on>
+      <visualize>false</visualize>
+      <topic>rgbd</topic>
+      <gz_frame_id>camera_optical_frame</gz_frame_id>
+      <camera>
+        <horizontal_fov>1.518</horizontal_fov>
+        <image>
+          <width>848</width>
+          <height>480</height>
+          <format>R8G8B8</format>
+        </image>
+        <lens>
+          <intrinsics>
+            <fx>446.998</fx>
+            <fy>446.998</fy>
+            <cx>424.0</cx>
+            <cy>240.0</cy>
+            <s>0.0</s>
+          </intrinsics>
+        </lens>
+        <clip>
+          <near>0.4</near>
+          <far>12.0</far>
+        </clip>
+        <noise>
+          <type>gaussian</type>
+          <mean>0.0</mean>
+          <stddev>0.005</stddev>
+        </noise>
+        <depth_camera>
+          <clip>
+            <near>0.4</near>
+            <far>10.0</far>
+          </clip>
+        </depth_camera>
+      </camera>
+    </sensor>
+  </gazebo>
+
+  <gazebo reference="imu_link">
+    <sensor name="imu_sensor" type="imu">
+      <update_rate>100</update_rate>
+      <always_on>true</always_on>
+      <topic>imu</topic>
+      <gz_frame_id>imu_link</gz_frame_id>
+      <imu>
+        <angular_velocity>
+          <x><noise type="gaussian"><mean>0</mean><stddev>0.0009</stddev></noise></x>
+          <y><noise type="gaussian"><mean>0</mean><stddev>0.0009</stddev></noise></y>
+          <z><noise type="gaussian"><mean>0</mean><stddev>0.0009</stddev></noise></z>
+        </angular_velocity>
+        <linear_acceleration>
+          <x><noise type="gaussian"><mean>0</mean><stddev>0.017</stddev></noise></x>
+          <y><noise type="gaussian"><mean>0</mean><stddev>0.017</stddev></noise></y>
+          <z><noise type="gaussian"><mean>0</mean><stddev>0.017</stddev></noise></z>
+        </linear_acceleration>
+      </imu>
+    </sensor>
+  </gazebo>
+
+  <gazebo reference="lidar_link">
+    <sensor name="lidar" type="gpu_lidar">
+      <update_rate>10</update_rate>
+      <always_on>true</always_on>
+      <visualize>false</visualize>
+      <topic>lidar</topic>
+      <gz_frame_id>lidar_link</gz_frame_id>
+      <lidar>
+        <scan>
+          <horizontal>
+            <samples>800</samples>
+            <resolution>1</resolution>
+            <min_angle>-3.14159</min_angle>
+            <max_angle>3.14159</max_angle>
+          </horizontal>
+          <vertical>
+            <samples>1</samples>
+            <resolution>1</resolution>
+            <min_angle>0</min_angle>
+            <max_angle>0</max_angle>
+          </vertical>
+        </scan>
+        <range>
+          <min>0.15</min>
+          <max>12.0</max>
+          <resolution>0.01</resolution>
+        </range>
+        <noise>
+          <type>gaussian</type>
+          <mean>0.0</mean>
+          <stddev>0.01</stddev>
+        </noise>
+      </lidar>
+    </sensor>
+  </gazebo>
+
+  <gazebo>
+    <plugin filename="gz-sim-diff-drive-system"
+            name="gz::sim::systems::DiffDrive">
+      <left_joint>front_left_joint</left_joint>
+      <left_joint>rear_left_joint</left_joint>
+      <right_joint>front_right_joint</right_joint>
+      <right_joint>rear_right_joint</right_joint>
+      <wheel_separation>${track}</wheel_separation>
+      <wheel_radius>${wheel_r}</wheel_radius>
+      <max_linear_acceleration>1.0</max_linear_acceleration>
+      <topic>cmd_vel</topic>
+      <odom_topic>odom</odom_topic>
+      <frame_id>odom</frame_id>
+      <child_frame_id>base_footprint</child_frame_id>
+      <odom_publish_frequency>50</odom_publish_frequency>
+    </plugin>
+
+    <plugin filename="gz-sim-joint-state-publisher-system"
+            name="gz::sim::systems::JointStatePublisher">
+      <topic>joint_states</topic>
+    </plugin>
+
+    <!-- Lift. Arm + bucket ~3 kg at ~0.25 m plus a few cubes: ~10-20 N m to
+         hold, about a tenth of the stand-in's, and the arm's inertia about the
+         pivot is ~0.2 kg m2 against ~2.3, so the gains are scaled down with it
+         (the stand-in's d_gain 120 on this inertia is at the edge of stability
+         on the 2 ms step). Rests stowed at -1.45 like the stand-in. -->
+    <plugin filename="gz-sim-joint-position-controller-system"
+            name="gz::sim::systems::JointPositionController">
+      <joint_name>loader_lift_joint</joint_name>
+      <topic>arm/lift_cmd</topic>
+      <initial_position>-1.45</initial_position>
+      <p_gain>150</p_gain>
+      <i_gain>50</i_gain>
+      <d_gain>12</d_gain>
+      <i_max>50</i_max>
+      <i_min>-50</i_min>
+      <cmd_max>120</cmd_max>
+      <cmd_min>-120</cmd_min>
+    </plugin>
+
+    <!-- Gate slider, metres, 0 shut, 0.13 open. Force, not torque. -->
+    <plugin filename="gz-sim-joint-position-controller-system"
+            name="gz::sim::systems::JointPositionController">
+      <joint_name>hopper_gate_joint</joint_name>
+      <topic>hopper/gate_cmd</topic>
+      <p_gain>2000</p_gain>
+      <i_gain>200</i_gain>
+      <d_gain>50</d_gain>
+      <i_max>50</i_max>
+      <i_min>-50</i_min>
+      <cmd_max>100</cmd_max>
+      <cmd_min>-100</cmd_min>
+    </plugin>
+
+    <!-- Ground truth pose, EVALUATION ONLY (see rover.urdf.xacro). -->
+    <plugin filename="gz-sim-pose-publisher-system"
+            name="gz::sim::systems::PosePublisher">
+      <publish_link_pose>false</publish_link_pose>
+      <publish_collision_pose>false</publish_collision_pose>
+      <publish_visual_pose>false</publish_visual_pose>
+      <publish_sensor_pose>false</publish_sensor_pose>
+      <publish_model_pose>true</publish_model_pose>
+      <publish_nested_model_pose>true</publish_nested_model_pose>
+      <use_pose_vector_msg>true</use_pose_vector_msg>
+      <static_publisher>false</static_publisher>
+      <update_frequency>50</update_frequency>
+    </plugin>
+  </gazebo>
+
+</robot>

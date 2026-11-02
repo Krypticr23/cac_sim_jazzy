@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fast DDS with a shared-memory segment that holds whole camera frames.
+
+     A 640x480 colour frame is 900 kB, over the default SHM limit, so by default
+     it goes over UDP in fragments and most frames never arrive complete.
+     Measured with stand-in sensors, 15 Hz images, 2026-10-31 (rmem_max 212 kB):
+     odometry ~2 Hz with the defaults, ~15 Hz with this file.
+     Real D435i, 640x480 @ 15 Hz, Jazzy on the laptop, same date: colour 3.0 Hz and
+     aligned depth 1.9 Hz with the defaults, 15.0 Hz both with this file.
+
+     launch/sensor_mapping.launch.py and rover_real.launch.py set this for their
+     own nodes. Anything else
+     that subscribes to the images (a ros2 topic hz in another terminal) needs
+     FASTRTPS_DEFAULT_PROFILES_FILE pointing here too. UDP stays on for discovery
+     and for other machines. Ignored by any RMW other than Fast DDS. -->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>shm</transport_id>
+      <type>SHM</type>
+      <segment_size>16777216</segment_size>
+      <maxMessageSize>16777216</maxMessageSize>
+    </transport_descriptor>
+    <transport_descriptor>
+      <transport_id>udp</transport_id>
+      <type>UDPv4</type>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="large_images" is_default_profile="true">
+    <rtps>
+      <useBuiltinTransports>false</useBuiltinTransports>
+      <userTransports>
+        <transport_id>shm</transport_id>
+        <transport_id>udp</transport_id>
+      </userTransports>
+    </rtps>
+  </participant>
+</profiles>

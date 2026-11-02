@@ -49,14 +49,17 @@ FLIP_ROWS = True
 # at arena (1.0, 1.0) facing east, and raising the arm levered the rover 36 deg
 # onto its nose (2026-10-16). Keep plates >= 0.15 m outside the arm's lane
 # from the default spawn.
-# marker id -> (arena x, y, yaw the tag faces). Rulebook, markers only: at most
-# four; at most ONE on a wall, and only a wall touching the starting zone; the
-# rest on the starting-zone perimeter; plates within 60 cm of the floor.
+# marker id -> (arena x, y, yaw the tag faces). Rulebook "Marker Placement",
+# markers only: at most four; never in the obstacle zone, the berm construction
+# zone, on the floor/ceiling, or on a wall, except ONE on a wall touching the
+# starting zone; plates within 60 cm of the floor. The starting zone is
+# x, y 0..2, so the inner-edge plates stand at 1.95, INSIDE it: at 2.05 (until
+# 2026-10-21) they were in the obstacle zone, which is forbidden.
 MARKERS = [
     (0, 0.04, 1.00, 0.0),               # west wall, the one wall marker
-    (1, 1.00, 2.05, -math.pi / 2),      # north edge of the start zone, facing in
-    (2, 2.05, 0.25, math.pi),           # east edge, facing in; see MARKER CLEARANCE
-    (3, 2.05, 2.05, math.pi / 4),       # NE corner, facing out over the field
+    (1, 1.00, 1.95, -math.pi / 2),      # north edge of the start zone, facing in
+    (2, 1.95, 0.25, math.pi),           # east edge, facing in; see MARKER CLEARANCE
+    (3, 1.95, 1.95, math.pi / 4),       # NE corner, facing out over the field
 ]
 
 

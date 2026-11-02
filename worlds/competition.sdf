@@ -333,7 +333,7 @@
     </model>
     <model name="marker_1">
       <static>true</static>
-      <pose>-3.500 -0.450 0 0 0 -1.5708</pose>
+      <pose>-3.500 -0.550 0 0 0 -1.5708</pose>
       <link name="link">
         <!-- Stand. Sunk 0.35 m into the sand so the plate is carried, not floating.
              Set 0.04 m behind the plate (half plate thickness + post radius):
@@ -377,7 +377,7 @@
     </model>
     <model name="marker_2">
       <static>true</static>
-      <pose>-2.450 -2.250 0 0 0 3.1416</pose>
+      <pose>-2.550 -2.250 0 0 0 3.1416</pose>
       <link name="link">
         <!-- Stand. Sunk 0.35 m into the sand so the plate is carried, not floating.
              Set 0.04 m behind the plate (half plate thickness + post radius):
@@ -421,7 +421,7 @@
     </model>
     <model name="marker_3">
       <static>true</static>
-      <pose>-2.450 -0.450 0 0 0 0.7854</pose>
+      <pose>-2.550 -0.550 0 0 0 0.7854</pose>
       <link name="link">
         <!-- Stand. Sunk 0.35 m into the sand so the plate is carried, not floating.
              Set 0.04 m behind the plate (half plate thickness + post radius):

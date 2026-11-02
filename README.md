@@ -25,6 +25,7 @@ as a backup.
 - [Install and build](#install-and-build)
 - [Running it](#running-it)
 - [Real rover: drive and map with the RPLidar](#real-rover-drive-and-map-with-the-rplidar)
+- [Bench tests without the rover](#bench-tests-without-the-rover)
 - [Jetson Orin Nano](#jetson-orin-nano)
 - [Repository layout](#repository-layout)
 - [Known limitations](#known-limitations)
@@ -38,7 +39,7 @@ as a backup.
 | Chassis | 1.10 x 0.60 x 0.50 m box of 20x20 aluminium extrusion, 0.10 m ground clearance, four-wheel skid steer (wheel radius 0.16 m) |
 | Hopper | Upper triangle of the frame, split on the side diagonal (top-front to bottom-rear). Sloped floor runs to a rear gate hinged at the top |
 | Electronics bay | Lower triangle, under the hopper floor |
-| Arm | 2-DOF loader pivoting low on the front posts. The bucket digs at the front and pours over the top into the hopper |
+| Arm | 1-DOF loader pivoting low on the front posts, bucket welded to the arm (no wrist joint). The rover drives the level bucket into the pile, and lifting the arm past vertical turns the bucket over and pours it into the hopper |
 | RealSense | D455-class RGB-D, 848x480, 87 deg FOV, 0.80 m up on a mast off the front-right corner |
 | RPLidar | 2D, A2-class (360 deg, 800 samples, 10 Hz, 0.15-12 m) on top of the same mast, **0.90 m up, pitched 17 deg down** |
 | IMU | Gyro and accelerometer, no magnetometer |
@@ -69,7 +70,7 @@ is one straight line: the dig lane and the berm sit on the same x. The rover dig
 south, so its rear gate already points at the berm. Each cycle it:
 
 1. drives forward to the near face of the pile (re-measured before every scoop),
-2. digs, lifts the bucket and pours over the top into the hopper,
+2. drives the bucket into the pile, then swings the arm up and over the top, which tips the fixed bucket into the hopper,
 3. reverses straight up the lane, stopping short of material already on the berm,
 4. opens the gate and creeps forward in 8 cm steps until the hopper is empty.
 
@@ -334,7 +335,7 @@ because the map is built through it.
 
 ```bash
 ros2 launch cac_sim rover_real.launch.py lidar_port:=/dev/ttyUSB0 mcu_port:=/dev/ttyACM0 rviz:=true
-#   lidar_baud:=115200 (A1, A2M8) | 256000 (A2M12, A3) | 1000000 (S2)
+#   lidar_baud:=256000 (default: A2M12, A3) | 115200 (A1, A2M8) | 1000000 (S2)
 #   encoders:=false     no encoders: odometry is dead-reckoned from the commands
 ros2 run teleop_twist_keyboard teleop_twist_keyboard     # second terminal: i forward, j/l turn, k stop
 ros2 run nav2_map_server map_saver_cli -f ~/arena_map    # save the map
@@ -360,6 +361,53 @@ the slam_toolbox map for bring-up and testing. For competition use `mapping:=rta
 `lidar_range_max` once the value is agreed with the judges.
 
 ---
+
+## Bench tests without the rover
+
+Both of these run with no rover. Neither needs the URDF, Gazebo or a wheel odometry source.
+
+### RPLidar + RealSense mapping
+
+`launch/sensor_mapping.launch.py` runs the two sensors together into RTAB-Map on a hand-held or
+cart rig. It uses its own settings, not the rover's in `rtabmap.launch.py`.
+
+```bash
+sudo apt install ros-$ROS_DISTRO-rplidar-ros ros-$ROS_DISTRO-realsense2-camera ros-$ROS_DISTRO-rtabmap-ros \
+                 ros-$ROS_DISTRO-nav2-map-server
+sudo usermod -aG dialout $USER     # serial port access; log out and back in
+
+ros2 launch cac_sim sensor_mapping.launch.py mapping:=false rviz:=true   # look at the sensors first
+ros2 launch cac_sim sensor_mapping.launch.py rviz:=true                  # hand-held: visual odometry
+ros2 launch cac_sim sensor_mapping.launch.py odom_source:=icp rviz:=true # level lidar on a cart
+#   lidar_port:=/dev/ttyUSB0  lidar_baud:=256000 (default: A2M12, A3) | 115200 (A1, A2M8) | 1000000 (S2)
+#   lidar_scan_mode:=Standard (default, 360 points) | Boost | Sensitivity (~1180, varying length)
+#   lidar_tf:='0 0 0.10 0 0 0'   lidar relative to the camera: x y z yaw pitch roll, m and rad
+ros2 run nav2_map_server map_saver_cli -f ~/test_map                     # save the map
+```
+
+Measure `lidar_tf` on your rig. Then put something in front of it: if it appears behind in RViz,
+add 3.14159 to the yaw. The camera needs a USB 3 port. The map database, `~/.ros/sensor_mapping.db`,
+is wiped at each start, so save anything you want to keep first.
+
+The launch sets `FASTRTPS_DEFAULT_PROFILES_FILE` to `config/fastdds_large_images.xml` for its own
+nodes, because camera frames this size mostly fail to arrive over default Fast DDS. A
+`ros2 topic hz` on an image in another terminal needs the same variable, or it reads low.
+
+### Motor bridge
+
+`launch/bridge_test.launch.py` runs `rover_bridge.py` against `scripts/fake_rover_base.py`, a
+simulated board that speaks the protocol of `firmware/rover_base/rover_base.ino` on a virtual
+serial port, watchdog included.
+
+```bash
+ros2 launch cac_sim bridge_test.launch.py
+ros2 run teleop_twist_keyboard teleop_twist_keyboard     # second terminal
+ros2 topic echo /rover/status                            # third terminal
+ros2 launch cac_sim bridge_test.launch.py mcu_port:=/dev/ttyACM0   # the real board; motors will turn
+```
+
+The simulated wheels never slip, so this tests the link and the arithmetic, not odometry on the
+ground. Commands keep driving for up to `cmd_timeout` (0.5 s) after they stop, by design.
 
 ## Jetson Orin Nano
 
@@ -460,7 +508,7 @@ scripts/
   arm_control.py, arm_kinematics.py, sand_gripper.py, sand_score.py,
   park_for_dig.py, spawn_sand.py, gen_sand.py
                              LEGACY: the earlier 4-DOF backhoe arm and sphere sand. The current
-                             rover uses the 2-DOF loader, so these do not match the URDF
+                             rover uses the 1-DOF loader, so these do not match the URDF
 ```
 
 ---
