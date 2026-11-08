@@ -13,6 +13,10 @@ use rover_real.launch.py mapping:=rtabmap.
     # sensors only, to look at them before mapping
     ros2 launch cac_sim sensor_mapping.launch.py mapping:=false rviz:=true
 
+    # 2D slam_toolbox instead of RTAB-Map (what rover_real.launch.py runs by
+    # default): level lidar, ICP odometry; the camera is only shown, not mapped
+    ros2 launch cac_sim sensor_mapping.launch.py mapping:=slam_toolbox rviz:=true
+
     # RealSense alone, no lidar plugged in: depth-only grid, visual odometry
     ros2 launch cac_sim sensor_mapping.launch.py lidar:=false rviz:=true
 
@@ -29,6 +33,8 @@ Starts
                               (visual odometry does not use it, and a D435 has none)
   static_transform_publisher  camera_link -> lidar_link, from lidar_tf
   mapping:=true               rgbd_odometry or icp_odometry, then rtabmap: /map + TF map -> odom
+  mapping:=slam_toolbox       icp_odometry, then slam_toolbox (config/slam_toolbox_rover.yaml,
+                              base frame camera_link): /map + TF map -> odom
   rviz:=true                  rviz2, config/sensor_mapping.rviz
 
 THE RIG. camera_link is the root of the rig (x forward, y left, z up), so there
@@ -50,10 +56,14 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import (DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction,
-                            SetEnvironmentVariable)
+from launch.actions import (DeclareLaunchArgument, EmitEvent, GroupAction, IncludeLaunchDescription,
+                            OpaqueFunction, RegisterEventHandler, SetEnvironmentVariable)
+from launch.events import matches_action
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch_ros.actions import Node
+from launch_ros.actions import LifecycleNode, Node
+from launch_ros.event_handlers import OnStateTransition
+from launch_ros.events.lifecycle import ChangeState
+from lifecycle_msgs.msg import Transition
 
 CAM = '/camera/camera'    # realsense2_camera 4.5x: camera_namespace/camera_name
 
@@ -142,11 +152,38 @@ def include(path, args):
                        scoped=True, forwarding=False)
 
 
+def slam_toolbox(params):
+    """slam_toolbox online async, started so it actually maps on either ROS distro.
+
+    Humble (the Jetson): a plain node that starts mapping on its own. Jazzy and
+    later: a lifecycle node. Started as a plain Node there it sits 'unconfigured'
+    for good (no /map, no map->odom, no error), so configure and then activate it,
+    as slam_toolbox's own launch files do. Measured 2026-11-08 on the laptop.
+    """
+    kw = dict(package='slam_toolbox', executable='async_slam_toolbox_node', name='slam_toolbox',
+              namespace='', output='screen')
+    if os.environ.get('ROS_DISTRO', 'humble') == 'humble':
+        return [Node(parameters=params, **kw)]
+    node = LifecycleNode(parameters=params + [{'use_lifecycle_manager': False}], **kw)
+    change = lambda t: EmitEvent(event=ChangeState(  # noqa: E731
+        lifecycle_node_matcher=matches_action(node), transition_id=t))
+    return [node, change(Transition.TRANSITION_CONFIGURE),
+            RegisterEventHandler(OnStateTransition(
+                target_lifecycle_node=node, start_state='configuring', goal_state='inactive',
+                entities=[change(Transition.TRANSITION_ACTIVATE)]))]
+
+
 def launch_setup(context):
     a = context.launch_configurations      # all plain strings by now
     on = lambda k: a[k].lower() == 'true'  # noqa: E731
-    # no images, so nothing else could drive it
-    odom_source = 'icp' if not on('camera') else a['odom_source']
+    mapping = {'true': 'rtabmap', 'false': 'none'}.get(a['mapping'].lower(), a['mapping'].lower())
+    if mapping not in ('rtabmap', 'slam_toolbox', 'none'):
+        raise RuntimeError(f"mapping must be true (rtabmap), slam_toolbox or false, not '{a['mapping']}'")
+    if mapping == 'slam_toolbox' and not on('lidar'):
+        raise RuntimeError('mapping:=slam_toolbox needs the lidar')
+    # no images, so nothing else could drive it; slam_toolbox matches scans, so
+    # its odometry is the lidar's too
+    odom_source = 'icp' if not on('camera') or mapping == 'slam_toolbox' else a['odom_source']
     if odom_source not in ('visual', 'icp'):
         raise RuntimeError(f"odom_source must be visual or icp, not '{odom_source}'")
     if odom_source == 'icp' and not on('lidar'):
@@ -188,7 +225,18 @@ def launch_setup(context):
                                      'scan_mode': a['lidar_scan_mode'],
                                      'inverted': False}]))
 
-    if on('mapping'):
+    if mapping == 'slam_toolbox':
+        # icp_odometry publishes odom -> camera_link; slam_toolbox adds map -> odom
+        out.append(Node(package='rtabmap_odom', executable='icp_odometry', name='icp_odometry',
+                        output='screen',
+                        parameters=[{'frame_id': 'camera_link', 'odom_frame_id': 'odom',
+                                     'qos_scan': 2, 'subscribe_scan': True, **ICP_ODOM_PARAMS}],
+                        remappings=[('scan', '/scan'), ('odom', '/odom_icp')]))
+        share = get_package_share_directory('cac_sim')
+        out += slam_toolbox([os.path.join(share, 'config', 'slam_toolbox_rover.yaml'),
+                             {'base_frame': 'camera_link'}])   # the rig has no base_footprint
+
+    if mapping == 'rtabmap':
         common = {**COMMON, 'odom_frame_id': 'odom'}
         image_remaps = [('rgb/image', CAM + '/color/image_raw'),
                         ('depth/image', CAM + '/aligned_depth_to_color/image_raw'),
@@ -237,7 +285,8 @@ def generate_launch_description():
         arg('lidar_scan_mode', default_value='Standard', description='Standard, Boost or Sensitivity'),
         arg('lidar_tf', default_value='0 0 0.10 0 0 0',
             description="lidar relative to camera_link: 'x y z yaw pitch roll', m and rad"),
-        arg('mapping', default_value='true', description='false: the sensors and TF only'),
+        arg('mapping', default_value='true',
+            description='true = RTAB-Map, slam_toolbox = 2D slam_toolbox, false = the sensors and TF only'),
         arg('odom_source', default_value='visual', description="'visual' or 'icp' (level lidar)"),
         arg('database_path', default_value='~/.ros/sensor_mapping.db',
             description='wiped at each start; separate from the rover map in ~/.ros/rtabmap.db'),

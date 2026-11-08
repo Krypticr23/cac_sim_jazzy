@@ -399,6 +399,7 @@ sudo usermod -aG dialout $USER     # serial port access; log out and back in
 ros2 launch cac_sim sensor_mapping.launch.py mapping:=false rviz:=true   # look at the sensors first
 ros2 launch cac_sim sensor_mapping.launch.py rviz:=true                  # hand-held: visual odometry
 ros2 launch cac_sim sensor_mapping.launch.py odom_source:=icp rviz:=true # level lidar on a cart
+ros2 launch cac_sim sensor_mapping.launch.py mapping:=slam_toolbox rviz:=true  # 2D slam_toolbox, level lidar
 #   lidar_port:=/dev/ttyUSB0  lidar_baud:=256000 (default: A2M12, A3) | 115200 (A1, A2M8) | 1000000 (S2)
 #   lidar_scan_mode:=Standard (default, 360 points) | Boost | Sensitivity (~1180, varying length)
 #   lidar_tf:='0 0 0.10 0 0 0'   lidar relative to the camera: x y z yaw pitch roll, m and rad

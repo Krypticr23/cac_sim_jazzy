@@ -51,10 +51,15 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import (DeclareLaunchArgument, ExecuteProcess, GroupAction, IncludeLaunchDescription,
-                            OpaqueFunction, SetEnvironmentVariable)
+from launch.actions import (DeclareLaunchArgument, EmitEvent, ExecuteProcess, GroupAction,
+                            IncludeLaunchDescription, OpaqueFunction, RegisterEventHandler,
+                            SetEnvironmentVariable)
+from launch.events import matches_action
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch_ros.actions import Node
+from launch_ros.actions import LifecycleNode, Node
+from launch_ros.event_handlers import OnStateTransition
+from launch_ros.events.lifecycle import ChangeState
+from lifecycle_msgs.msg import Transition
 
 CAM = '/camera/camera'    # realsense2_camera 4.5x: camera_namespace/camera_name
 
@@ -74,6 +79,27 @@ def include(path, args):
                         IncludeLaunchDescription(PythonLaunchDescriptionSource(path),
                                                  launch_arguments=args.items())],
                        scoped=True, forwarding=False)
+
+
+def slam_toolbox(params):
+    """slam_toolbox online async, started so it actually maps on either ROS distro.
+
+    Humble (the Jetson): a plain node that starts mapping on its own. Jazzy and
+    later: a lifecycle node. Started as a plain Node there it sits 'unconfigured'
+    for good (no /map, no map->odom, no error), so configure and then activate it,
+    as slam_toolbox's own launch files do. Measured 2026-11-08 on the laptop.
+    """
+    kw = dict(package='slam_toolbox', executable='async_slam_toolbox_node', name='slam_toolbox',
+              namespace='', output='screen')
+    if os.environ.get('ROS_DISTRO', 'humble') == 'humble':
+        return [Node(parameters=params, **kw)]
+    node = LifecycleNode(parameters=params + [{'use_lifecycle_manager': False}], **kw)
+    change = lambda t: EmitEvent(event=ChangeState(  # noqa: E731
+        lifecycle_node_matcher=matches_action(node), transition_id=t))
+    return [node, change(Transition.TRANSITION_CONFIGURE),
+            RegisterEventHandler(OnStateTransition(
+                target_lifecycle_node=node, start_state='configuring', goal_state='inactive',
+                entities=[change(Transition.TRANSITION_ACTIVATE)]))]
 
 
 def launch_setup(context):
@@ -141,9 +167,7 @@ def launch_setup(context):
             }))
 
     if mapping == 'slam_toolbox':
-        out.append(Node(package='slam_toolbox', executable='async_slam_toolbox_node', name='slam_toolbox',
-                        output='screen',
-                        parameters=[os.path.join(share, 'config', 'slam_toolbox_rover.yaml')]))
+        out += slam_toolbox([os.path.join(share, 'config', 'slam_toolbox_rover.yaml')])
     elif mapping == 'rtabmap':
         out.append(include(os.path.join(share, 'launch', 'rtabmap.launch.py'), {
                 'use_sim_time': 'false',
