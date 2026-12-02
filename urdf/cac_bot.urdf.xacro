@@ -43,6 +43,9 @@
 <robot name="cac_rover" xmlns:xacro="http://www.ros.org/wiki/xacro">
 
   <xacro:arg name="lidar_tilt_deg" default="17"/>
+  <!-- lidar_yaw_deg: yaw of the RPLidar about its vertical axis. 0 in the sim;
+       180 when the real unit is turned so its scan x axis points backwards. -->
+  <xacro:arg name="lidar_yaw_deg" default="0"/>
   <!-- Which end of the hopper the gate is in. "front" (default) is the CAD as
        drawn (main_Export_V3) and the team's frame (confirmed 2026-10-26 from a
        SolidWorks screenshot: opening in the front face, floor running down to
@@ -555,6 +558,7 @@
 
   <xacro:property name="lidar_z" value="${0.90 - base_h}"/>   <!-- base_link z -->
   <xacro:property name="lidar_tilt" value="${radians(float($(arg lidar_tilt_deg)))}"/>
+  <xacro:property name="lidar_yaw" value="${radians(float($(arg lidar_yaw_deg)))}"/>
   <link name="lidar_link">
     <inertial>
       <mass value="0.19"/>
@@ -569,7 +573,7 @@
   <joint name="lidar_joint" type="fixed">
     <parent link="mast_link"/>
     <child link="lidar_link"/>
-    <origin xyz="0.03 0 ${lidar_z}" rpy="0 ${lidar_tilt} 0"/>
+    <origin xyz="0.03 0 ${lidar_z}" rpy="0 ${lidar_tilt} ${lidar_yaw}"/>
   </joint>
 
   <link name="imu_link">

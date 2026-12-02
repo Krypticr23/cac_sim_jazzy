@@ -322,6 +322,20 @@ the grounds together and put 10 k pull-downs on all four PWM lines. Set `TICKS_P
 ships at 80 of 255 for the bench; raise it once direction and tick count are proven.
 It stops the motors by itself if the bridge goes quiet for 0.5 s.
 
+**The rover currently runs the team's ESP32 sketch, not this firmware.** It speaks
+`HELLO,1` / `DRIVE,<seq>,<left pwm>,<right pwm>` / `STOP,<seq>` and reports
+`RC,<ch5>,<left>,<right>` (CH5 > 1500 = the RC transmitter has taken over), open loop
+with no encoders and a 300 ms host timeout. `rover_bridge.py` speaks it with
+`protocol:=drive`, which is the launch default (`mcu_protocol:=drive`; `:=cac` for the
+table below). m/s become pwm through `max_wheel_speed` (wheel m/s at pwm 255, default
+0.419 from the sketch's 50 rpm and 0.160 m wheel: measure it) and are capped at
+`pwm_limit` (default 80 of 255). Before trusting it on the ground, check: the sketch's
+FR pins (array PWM 4 / DIR 16, header comment PWM 16 / DIR 4: one is wrong, and if the
+wiring follows the comment FR runs at full speed whenever it goes forward); GPIO 12
+(RL DIR) is a boot strapping pin, so the ESP32 may not boot if the driver pulls it
+high; and set the receiver failsafe (CH5 low, throttle centred), since in manual mode
+the sketch only stops when iBUS frames stop, and the FS-iA10B keeps sending them.
+
 Most ESP32 boards show up as `/dev/ttyUSB*`, not `/dev/ttyACM0`, so pass `mcu_port`.
 Use the `/dev/serial/by-id/` path: a board with a CP2102 has the same USB ID as the
 RPLidar, and the `/dev/rplidar` udev rule matches it too.
@@ -351,10 +365,15 @@ sudo usermod -aG dialout $USER     # serial port access; log out and back in
 0.90 m pitched 17 deg down (default 17). Set `lidar_tilt_deg` to the real angle either way,
 because the map is built through it.
 
-**4. Run** (find the ports with `ls /dev/ttyUSB* /dev/ttyACM*`):
+**4. Run.** The ports default to the udev links `/dev/rplidar` and `/dev/rover_mcu`, which
+`scripts/laptop_setup.sh` makes on a laptop (it also adds you to dialout, removes brltty,
+and stops lid-close suspend). Without them pass `lidar_port:=` and `mcu_port:=` with the
+`/dev/serial/by-id/` paths.
 
 ```bash
-ros2 launch cac_sim rover_real.launch.py lidar_port:=/dev/ttyUSB0 mcu_port:=/dev/ttyACM0 rviz:=true
+ros2 launch cac_sim rover_real.launch.py model:=cac_bot rviz:=true
+#   mcu_protocol:=drive (default, team sketch) | cac (firmware/rover_base)
+#   pwm_limit:=80  max_wheel_speed:=0.419      drive protocol only
 #   lidar_baud:=256000 (default: A2M12, A3) | 115200 (A1, A2M8) | 1000000 (S2)
 #   encoders:=false     no encoders: odometry is dead-reckoned from the commands
 ros2 run teleop_twist_keyboard teleop_twist_keyboard     # second terminal: i forward, j/l turn, k stop
@@ -424,7 +443,7 @@ serial port, watchdog included.
 ros2 launch cac_sim bridge_test.launch.py
 ros2 run teleop_twist_keyboard teleop_twist_keyboard     # second terminal
 ros2 topic echo /rover/status                            # third terminal
-ros2 launch cac_sim bridge_test.launch.py mcu_port:=/dev/ttyACM0   # the real board; motors will turn
+ros2 launch cac_sim bridge_test.launch.py mcu_port:=/dev/rover_mcu   # the real board (team sketch); motors will turn
 ```
 
 The simulated wheels never slip, so this tests the link and the arithmetic, not odometry on the

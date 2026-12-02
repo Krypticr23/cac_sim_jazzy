@@ -2,7 +2,7 @@
 """
 Bridge between ROS 2 and the REAL rover's motor controller (basic functions).
 
-    ros2 run cac_sim rover_bridge.py --ros-args -p port:=/dev/ttyACM0
+    ros2 run cac_sim rover_bridge.py --ros-args -p port:=/dev/rover_mcu
     (normally started by launch/rover_real.launch.py)
 
 ROS side
@@ -12,11 +12,20 @@ ROS side
               TF odom -> base_footprint        (publish_tf:=false if an EKF publishes it)
               /rover/status  std_msgs/String   link state, once a second
 
-Serial side, ASCII lines at `baud` (firmware/rover_base/rover_base.ino):
+Serial side, ASCII lines at `baud`; two protocols (parameter `protocol`):
+ protocol:=cac (default; firmware/rover_base/rover_base.ino)
   host -> MCU   "V <left m/s> <right m/s>\\n"   at `rate` Hz, even when stopped
                 "S\\n"                          stop now
   MCU  -> host  "E <left ticks> <right ticks>\\n"  cumulative encoder counts
                 "I <text>"                     info, logged
+ protocol:=drive (the team's ESP32 sketch: HELLO / DRIVE / STOP / PING, open loop)
+  host -> MCU   "HELLO,1"  once after the port opens   -> "HELLO_ACK,1,ESP32_ROVER,1"
+                "DRIVE,<seq>,<left pwm>,<right pwm>"   at `rate` Hz, pwm -255..255
+                "STOP,<seq>"                           stop now
+  MCU  -> host  "ACK,..." / "ERR,..." (logged), "RC,<ch5>,<left>,<right>" at 20 Hz:
+                ch5 > 1500 = the RC transmitter has taken over (manual) and DRIVE is
+                ignored by the MCU. No speed loop: m/s -> pwm is linear with
+                `max_wheel_speed` (m/s at pwm 255) and capped at `pwm_limit`.
 
 SAFETY. The rover stops if /cmd_vel goes quiet for cmd_timeout s, if /estop
 is true, or if the serial link drops; the firmware has its own watchdog and
@@ -32,10 +41,12 @@ until odometry agrees. The 2D SLAM (slam_toolbox) corrects drift from the scan.
 """
 
 import math
+import signal
 import threading
 import time
 
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from geometry_msgs.msg import TransformStamped, Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
@@ -56,7 +67,7 @@ class RoverBridge(Node):
     def __init__(self):
         super().__init__('rover_bridge')
         p = self.declare_parameter
-        self.port = p('port', '/dev/ttyACM0').value
+        self.port = p('port', '/dev/rover_mcu').value
         self.baud = p('baud', 115200).value
         self.rate = p('rate', 20.0).value
         self.wheel_r = p('wheel_radius', 0.16).value          # m, rover.urdf.xacro
@@ -71,6 +82,27 @@ class RoverBridge(Node):
         self.publish_tf = p('publish_tf', True).value
         self.odom_frame = p('odom_frame', 'odom').value
         self.base_frame = p('base_frame', 'base_footprint').value
+        self.protocol = p('protocol', 'cac').value             # 'cac' or 'drive'
+        # drive protocol only: wheel speed at pwm 255 (team sketch: 50 rpm, 0.160 m
+        # wheel -> 0.42 m/s; MEASURE it) and a pwm cap for bench testing
+        self.max_ws = p('max_wheel_speed', 50 / 60 * math.pi * 0.160).value
+        self.pwm_limit = int(p('pwm_limit', 80).value)
+        if self.protocol not in ('cac', 'drive'):
+            raise ValueError(f"protocol must be 'cac' or 'drive', not {self.protocol!r}")
+        # wiring fixes on the host side (the MCU code stays as it is):
+        # swap_sides = the MCU's "left" output drives the right wheels;
+        # invert_left/right = that side turns backwards when told forwards
+        self.swap_sides = p('swap_sides', False).value
+        self.invert_left = p('invert_left', False).value
+        self.invert_right = p('invert_right', False).value
+        self.seq = 0
+        self.manual = False            # drive protocol: RC override active (MCU says so)
+        self.rc_pwm = (0, 0)
+        self.hello = False
+        if self.protocol == 'drive' and self.encoders:
+            # the team sketch sends no ticks: /odom would sit still forever
+            self.get_logger().warn('protocol drive has no encoder data: encoders forced false')
+            self.encoders = False
 
         self.cmd = (0.0, 0.0)          # target wheel speeds, m/s
         self.out = [0.0, 0.0]          # ramped wheel speeds actually sent
@@ -92,7 +124,10 @@ class RoverBridge(Node):
         self.create_timer(1.0, self.status)
         self.reader = threading.Thread(target=self.read_loop, daemon=True)
         self.reader.start()
-        self.get_logger().info(f'rover_bridge on {self.port} @ {self.baud}, encoders={self.encoders}')
+        self.get_logger().info(f'rover_bridge on {self.port} @ {self.baud}, protocol={self.protocol}, '
+                               f'encoders={self.encoders}'
+                               + (f', pwm_limit={self.pwm_limit}, max_wheel_speed={self.max_ws:.3f} m/s'
+                                  if self.protocol == 'drive' else ''))
 
     # ------------------------------------------------------------- ROS input
     def on_cmd(self, msg):
@@ -105,7 +140,7 @@ class RoverBridge(Node):
     def on_estop(self, msg):
         if msg.data and not self.estop:
             self.get_logger().warn('E-STOP')
-            self.write('S')
+            self.send_stop()
         self.estop = msg.data
 
     # ---------------------------------------------------------------- serial
@@ -118,6 +153,9 @@ class RoverBridge(Node):
             time.sleep(2.0)            # most Arduinos reset when the port opens
             self.ser.reset_input_buffer()
             self.get_logger().info(f'serial connected: {self.port}')
+            if self.protocol == 'drive':
+                self.hello = False
+                self.ser.write(b'HELLO,1\n')
             return True
         except (serial.SerialException, OSError) as e:
             self.ser = None
@@ -157,6 +195,70 @@ class RoverBridge(Node):
                 self.on_ticks(left, right)
             elif line.startswith('I '):
                 self.get_logger().info(f'MCU: {line[2:]}')
+            elif self.protocol == 'drive':
+                self.on_drive_line(line)
+
+    def on_drive_line(self, line):
+        f = line.split(',')
+        if f[0] == 'RC' and len(f) == 4:
+            try:
+                ch5, left, right = int(f[1]), int(f[2]), int(f[3])
+            except ValueError:
+                return
+            manual = ch5 > 1500
+            if manual != self.manual:
+                self.get_logger().warn('RC OVERRIDE: transmitter is driving, /cmd_vel ignored'
+                                       if manual else 'RC override off: back to /cmd_vel')
+            self.manual, self.rc_pwm = manual, (left, right)
+        elif f[0] == 'HELLO_ACK':
+            self.hello = True
+            self.get_logger().info(f'MCU: {line}')
+        elif f[0] == 'ERR':
+            self.get_logger().error(f'MCU: {line}', throttle_duration_sec=2.0)
+        elif f[0] not in ('ACK', 'PONG') and line:
+            self.get_logger().info(f'MCU: {line}', throttle_duration_sec=5.0)
+
+    # ----------------------------------------------------- protocol output
+    def hw_map(self, left, right):
+        """Rover-frame wheel values <-> MCU channel values (its own inverse)."""
+        if self.invert_left:
+            left = -left
+        if self.invert_right:
+            right = -right
+        return (right, left) if self.swap_sides else (left, right)
+
+    def hw_unmap(self, a, b):
+        if self.swap_sides:
+            a, b = b, a
+        return (-a if self.invert_left else a), (-b if self.invert_right else b)
+
+    def to_pwm(self, left, right):
+        """m/s -> pwm, scaled together so a capped turn keeps its shape."""
+        k = 255.0 / self.max_ws
+        pl, pr = left * k, right * k
+        m = max(abs(pl), abs(pr))
+        if m > self.pwm_limit:
+            pl, pr = pl * self.pwm_limit / m, pr * self.pwm_limit / m
+        return int(round(pl)), int(round(pr))
+
+    def send_speeds(self, left, right):
+        """Send wheel speeds; return the speeds the wheels should actually get."""
+        if self.protocol == 'cac':
+            a, b = self.hw_map(left, right)
+            self.write(f'V {a:.3f} {b:.3f}')
+            return left, right
+        pl, pr = self.to_pwm(left, right)
+        a, b = self.hw_map(pl, pr)
+        self.seq += 1
+        self.write(f'DRIVE,{self.seq},{a},{b}')
+        return pl * self.max_ws / 255, pr * self.max_ws / 255
+
+    def send_stop(self):
+        if self.protocol == 'cac':
+            self.write('S')
+        else:
+            self.seq += 1
+            self.write(f'STOP,{self.seq}')
 
     # ------------------------------------------------------------- odometry
     def on_ticks(self, left, right):
@@ -215,22 +317,26 @@ class RoverBridge(Node):
         for i in (0, 1):
             d = target[i] - self.out[i]
             self.out[i] += max(-step, min(step, d))
-        if self.estop:
-            self.out = [0.0, 0.0]
-        self.write(f'V {self.out[0]:.3f} {self.out[1]:.3f}')
+        if self.estop or self.manual:
+            self.out = [0.0, 0.0]      # manual: restart the ramp from 0 when RC lets go
+        applied = self.send_speeds(*self.out)
+        if self.manual:                # the MCU drives from RC; dead-reckon what it applies
+            applied = tuple(v * self.max_ws / 255 for v in self.hw_unmap(*self.rc_pwm))
         if not self.encoders:      # dead reckoning from what was commanded
-            self.integrate(self.out[0] * dt, self.out[1] * dt, dt)
+            self.integrate(applied[0] * dt, applied[1] * dt, dt)
         self.publish_odom()
 
     def status(self):
         link = 'connected' if self.ser is not None else 'DISCONNECTED'
-        cmd = 'estop' if self.estop else ('idle' if time.monotonic() - self.last_cmd > self.cmd_timeout else 'driving')
+        if self.protocol == 'drive' and self.ser is not None and not self.hello:
+            link += ' (no HELLO_ACK yet: wrong firmware/port?)'
+        cmd = 'RC MANUAL' if self.manual else 'estop' if self.estop else ('idle' if time.monotonic() - self.last_cmd > self.cmd_timeout else 'driving')
         self.status_pub.publish(String(data=f'serial {link}, {cmd}, wheels {self.out[0]:+.2f} {self.out[1]:+.2f} m/s, '
                                             f'odom ({self.x:.2f}, {self.y:.2f}, {math.degrees(self.th):.0f} deg)'))
 
     def shutdown(self):
         for _ in range(3):
-            self.write('S')
+            self.send_stop()
             time.sleep(0.05)
 
 
@@ -239,9 +345,12 @@ def main():
     node = RoverBridge()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        # Ctrl+C reaches us twice (terminal + ros2 launch forwarding it): don't let
+        # the second one cut the stop commands short
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         node.shutdown()
         node.destroy_node()
         rclpy.try_shutdown()

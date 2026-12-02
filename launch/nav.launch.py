@@ -66,7 +66,7 @@ MODEL_OVERRIDES = {
 }
 
 
-def resolved_params(src, use_sim_time, profile, model='rover'):
+def resolved_params(src, use_sim_time, profile, model='rover', odom_topic='/odometry/filtered'):
     """The yaml with use_sim_time in every node and the profile applied. One file
     for the container AND the components: the costmaps are child nodes of
     controller_server / planner_server and only see the container's params file."""
@@ -82,6 +82,8 @@ def resolved_params(src, use_sim_time, profile, model='rover'):
         for k, v in d.items():
             if k == 'ros__parameters':
                 v['use_sim_time'] = use_sim_time
+                if 'odom_topic' in v:      # whichever odometry is running (EKF, ICP, visual)
+                    v['odom_topic'] = odom_topic
             if k == 'plugin' and not humble and isinstance(v, str) and v.startswith('nav2_'):
                 d[k] = v.replace('/', '::')
             elif isinstance(v, dict):
@@ -114,7 +116,7 @@ def launch_setup(context):
     if a['model'] not in MODEL_OVERRIDES:
         raise RuntimeError(f"model must be one of {sorted(MODEL_OVERRIDES)}, not '{a['model']}'")
     params = resolved_params(os.path.join(share, 'config', 'nav2_rover.yaml'), sim_time, profile,
-                             a['model'])
+                             a['model'], a['odom_topic'])
     sim = {'use_sim_time': sim_time}
     bts = os.path.join(share, 'config', 'behavior_trees')
 
@@ -166,5 +168,7 @@ def generate_launch_description():
         arg('depth_topic', default_value='/rgbd/depth_image'),
         arg('depth_info_topic', default_value='/rgbd/camera_info'),
         arg('cmd_vel_topic', default_value='/cmd_vel'),
+        arg('odom_topic', default_value='/odometry/filtered',
+            description='/odom_icp or /odom_visual with rtabmap odom_source:=icp|visual'),
         OpaqueFunction(function=launch_setup),
     ])

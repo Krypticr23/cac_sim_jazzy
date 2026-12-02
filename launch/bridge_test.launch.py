@@ -13,7 +13,9 @@ same bridge and the same serial protocol rover_real.launch.py uses.
 
     # the actual board on the desk instead of the simulated one. THE MOTORS WILL
     # TURN if they are wired up: wheels off the ground, or the drivers unpowered.
-    ros2 launch cac_sim bridge_test.launch.py mcu_port:=/dev/ttyACM0
+    # It speaks the team's ESP32 sketch (mcu_protocol:=drive, pwm capped at pwm_limit);
+    # mcu_protocol:=cac for firmware/rover_base. The simulated board is always cac.
+    ros2 launch cac_sim bridge_test.launch.py mcu_port:=/dev/rover_mcu
 
 Starts
   scripts/fake_rover_base.py  the simulated board (not when mcu_port is set)
@@ -53,6 +55,9 @@ def launch_setup(context):
                                   name='fake_rover_base', output='screen'))
     out.append(Node(package='cac_sim', executable='rover_bridge.py', name='rover_bridge', output='screen',
                     parameters=[{'port': a['mcu_port'] or FAKE_PORT,
+                                 'protocol': a['mcu_protocol'] if a['mcu_port'] else 'cac',
+                                 'encoders': not a['mcu_port'] or a['mcu_protocol'] == 'cac',
+                                 'pwm_limit': int(a['pwm_limit']),
                                  'wheel_radius': wheel_r,
                                  'track': track}]))
     return out
@@ -63,5 +68,7 @@ def generate_launch_description():
     return LaunchDescription([
         arg('model', default_value='cac_bot', description="wheel geometry: 'rover' or 'cac_bot'"),
         arg('mcu_port', default_value='', description='empty = the simulated board; else the real one'),
+        arg('mcu_protocol', default_value='drive', description="real board: drive (team sketch) or cac"),
+        arg('pwm_limit', default_value='80', description='mcu_protocol:=drive: max |pwm| sent, of 255'),
         OpaqueFunction(function=launch_setup),
     ])

@@ -19,17 +19,21 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 echo "== ROS packages for $DISTRO"
 sudo apt-get update
 sudo apt-get install -y \
-  ros-$DISTRO-rtabmap-ros ros-$DISTRO-slam-toolbox ros-$DISTRO-robot-localization \
+  ros-$DISTRO-rtabmap-ros ros-$DISTRO-slam-toolbox ros-$DISTRO-robot-localization ros-$DISTRO-imu-filter-madgwick \
   ros-$DISTRO-rplidar-ros ros-$DISTRO-realsense2-camera ros-$DISTRO-xacro \
   ros-$DISTRO-robot-state-publisher ros-$DISTRO-teleop-twist-keyboard \
   ros-$DISTRO-nav2-map-server ros-$DISTRO-cv-bridge python3-serial python3-colcon-common-extensions
 
-echo "== udev: fixed names /dev/rplidar (CP210x) and serial access for $USER"
-# The RPLidar's USB adapter is a Silicon Labs CP2102 (10c4:ea60). The motor MCU
-# keeps /dev/ttyACM0; give it a rule of its own once you know its idVendor/idProduct
-# (udevadm info -a -n /dev/ttyACM0 | grep -m2 -E 'idVendor|idProduct').
+echo "== udev: fixed names /dev/rplidar (CP210x), /dev/rover_mcu (CH340/CH9102) and serial access for $USER"
+# The RPLidar's USB adapter is a Silicon Labs CP2102 (10c4:ea60).
 echo 'KERNEL=="ttyUSB*", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", MODE:="0666", SYMLINK+="rplidar"' \
   | sudo tee /etc/udev/rules.d/99-rplidar.rules >/dev/null
+# /dev/rover_mcu: the ESP32 if its USB chip is a CH340 or CH9102 (rover_real.launch.py's default
+# mcu_port). A CP2102 ESP32 collides with the lidar rule: use /dev/serial/by-id/ then.
+printf '%s\n' \
+  'KERNEL=="ttyUSB*", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", MODE:="0666", SYMLINK+="rover_mcu"' \
+  'KERNEL=="tty[AU][CS][MB]*", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d4", MODE:="0666", SYMLINK+="rover_mcu"' \
+  | sudo tee /etc/udev/rules.d/99-rover-mcu.rules >/dev/null
 sudo udevadm control --reload-rules && sudo udevadm trigger
 sudo usermod -aG dialout "$USER"     # takes effect at next login
 

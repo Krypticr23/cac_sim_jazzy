@@ -161,7 +161,7 @@ LIDAR_PARAMS = {
     # obstacles along the whole path. Costs nothing ahead: the RealSense sees
     # the ground from ~1 m out and the tilted scan from 2.9 m. The bucket in
     # CARRY pose (~1.6 m out, low) is still outside it.
-    'Icp/RangeMin': '1.2',
+    'Icp/RangeMin': '1.2',            # icp_range_min:= overrides (level lidar: 0.3)
     'Grid/FootprintLength': '1.8',
     'Grid/FootprintWidth': '0.9',
     'Grid/FootprintHeight': '1.3',
@@ -239,6 +239,8 @@ def launch_setup(context):
     # /odometry/filtered has no publisher at all). Note this only takes effect
     # if COMMON drops 'odom_frame_id' — while that is set, both rtabmap and
     # rtabmap_viz read odometry from TF and ignore the topic.
+    icp_range_min = LaunchConfiguration('icp_range_min').perform(context)
+    icp_ratio = LaunchConfiguration('icp_ratio').perform(context)
     odom_topic = {'wheel': '/odometry/filtered', 'visual': '/odom_visual',
                   'icp': '/odom_icp'}[odom_source]
 
@@ -246,6 +248,8 @@ def launch_setup(context):
     if use_lidar:
         slam_params.update(LIDAR_PARAMS)
         slam_params['Icp/RangeMax'] = range_max
+        slam_params['Icp/RangeMin'] = icp_range_min
+        slam_params['Icp/CorrespondenceRatio'] = icp_ratio
         slam_params['Grid/RangeMax'] = range_max if float(range_max) > 0 else RTABMAP_PARAMS['Grid/RangeMax']
         if lidar_input == 'cloud':
             # the sim's /lidar/points
@@ -337,6 +341,8 @@ def launch_setup(context):
                      'use_sim_time': sim_time, 'qos_scan': 2, 'subscribe_scan': True,
                      **{k: v for k, v in LIDAR_PARAMS.items() if k.startswith('Icp/')},
                      'Icp/RangeMax': range_max,
+                     'Icp/RangeMin': icp_range_min,
+                     'Icp/CorrespondenceRatio': icp_ratio,
                      **ICP_ODOM_PARAMS}],
         remappings=[('scan', t['scan_topic']), ('odom', '/odom_icp')],
     )
@@ -385,6 +391,13 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'odom_linear_variance', default_value='0.001',
             description='per-link odometry variance, m^2, when odometry is read from TF'),
+        DeclareLaunchArgument(
+            'icp_range_min', default_value=LIDAR_PARAMS['Icp/RangeMin'],
+            description='m; drop nearer scan points (1.2 for the tilted mast scan, ~0.3 for a level one)'),
+        DeclareLaunchArgument(
+            'icp_ratio', default_value=LIDAR_PARAMS['Icp/CorrespondenceRatio'],
+            description='min matched fraction to accept a scan (real level A2M12 at rest: 0.23-0.28, '
+                        'so 0.2 reset as soon as it moved; 0.1 = the rtabmap default)'),
         DeclareLaunchArgument(
             'database_path', default_value='~/.ros/rtabmap.db',
             description='RTAB-Map database; give parallel runs their own, or they overwrite each other'),

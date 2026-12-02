@@ -6,8 +6,9 @@ Nano"); runs the same on a laptop.
 
     # basic: level lidar, 2D slam_toolbox map, drive with teleop
     ros2 launch cac_sim rover_real.launch.py
-    ros2 launch cac_sim rover_real.launch.py lidar_port:=/dev/ttyUSB0 mcu_port:=/dev/ttyACM0 \\
-        lidar_baud:=256000 encoders:=true rviz:=true
+    ros2 launch cac_sim rover_real.launch.py model:=cac_bot rviz:=true
+    # ports default to the udev links /dev/rplidar and /dev/rover_mcu (scripts/laptop_setup.sh);
+    # mcu_protocol:=drive (default) = the team's ESP32 sketch, :=cac = firmware/rover_base
 
     # the competition setup, the one the sim runs: RealSense + 17 deg tilted
     # lidar into RTAB-Map, wheel+gyro EKF, YOLO backup, Jetson-sized settings
@@ -124,7 +125,8 @@ def launch_setup(context):
         raise RuntimeError(f'model:={model}: expected one of {sorted(DRIVE)}')
     wheel_r, track = DRIVE[model]
     description = xacro.process_file(os.path.join(share, 'urdf', f'{model}.urdf.xacro'),
-                                     mappings={'lidar_tilt_deg': tilt}).toxml()
+                                     mappings={'lidar_tilt_deg': tilt,
+                                               'lidar_yaw_deg': a['lidar_yaw_deg']}).toxml()
     out = [
         Node(package='rplidar_ros', executable='rplidar_composition', name='rplidar', output='screen',
              parameters=[{'serial_port': a['lidar_port'],
@@ -141,6 +143,12 @@ def launch_setup(context):
         Node(package='cac_sim', executable='rover_bridge.py', name='rover_bridge', output='screen',
              parameters=[{'port': a['mcu_port'],
                           'encoders': on('encoders'),
+                          'protocol': a['mcu_protocol'],
+                          'pwm_limit': int(a['pwm_limit']),
+                          'max_wheel_speed': float(a['max_wheel_speed']),
+                          'swap_sides': on('swap_sides'),
+                          'invert_left': on('invert_left'),
+                          'invert_right': on('invert_right'),
                           'wheel_radius': wheel_r,
                           'track': track,
                           # with rtabmap the EKF owns odom->base_footprint
@@ -166,6 +174,13 @@ def launch_setup(context):
                 'enable_infra2': 'false',
             }))
 
+    if realsense:
+        # the D435i IMU has no orientation; RTAB-Map ignores IMU messages without one
+        out.append(Node(package='imu_filter_madgwick', executable='imu_filter_madgwick_node',
+                        name='imu_filter', output='screen',
+                        parameters=[{'use_mag': False, 'world_frame': 'enu', 'publish_tf': False}],
+                        remappings=[('imu/data_raw', CAM + '/imu'), ('imu/data', '/imu/data')]))
+
     if mapping == 'slam_toolbox':
         out += slam_toolbox([os.path.join(share, 'config', 'slam_toolbox_rover.yaml')])
     elif mapping == 'rtabmap':
@@ -180,8 +195,12 @@ def launch_setup(context):
                 'rgb_topic': CAM + '/color/image_raw',
                 'depth_topic': CAM + '/aligned_depth_to_color/image_raw',
                 'camera_info_topic': CAM + '/color/camera_info',
-                'imu_topic': CAM + '/imu',
+                'imu_topic': '/imu/data',          # imu_filter_madgwick below: with orientation
+                # a level scan's useful points are close; the tilted one drops its own bucket
+                'icp_range_min': '0.3' if float(tilt) == 0 else '1.2',
+                'icp_ratio': '0.1' if float(tilt) == 0 else '0.2',
                 'wheel_odom_topic': '/odom',
+                'odom_source': a['odom_source'],
                 'scan_topic': '/scan',
             }))
 
@@ -192,6 +211,8 @@ def launch_setup(context):
             'model': model,
             'depth_topic': CAM + '/aligned_depth_to_color/image_raw',
             'depth_info_topic': CAM + '/aligned_depth_to_color/camera_info',
+            'odom_topic': {'wheel': '/odometry/filtered', 'icp': '/odom_icp',
+                           'visual': '/odom_visual'}[a['odom_source']],
         }))
 
     if on('yolo'):
@@ -202,7 +223,8 @@ def launch_setup(context):
 
     if on('rviz'):
         out.append(Node(package='rviz2', executable='rviz2', output='screen',
-                        arguments=['-d', os.path.join(share, 'config', 'rover_real.rviz')]))
+                        arguments=['-d', os.path.join(share, 'config',
+                                                      'rover_nav.rviz' if on('nav') else 'rover_real.rviz')]))
     return out
 
 
@@ -219,18 +241,31 @@ def generate_launch_description():
     return LaunchDescription([
         large_images(),
         arg('model', default_value='rover', description="urdf/<model>.urdf.xacro: 'rover' or 'cac_bot'"),
-        arg('lidar_port', default_value='/dev/ttyUSB0'),
+        arg('lidar_port', default_value='/dev/rplidar', description='udev link from the setup scripts; else /dev/ttyUSB0'),
         arg('lidar_baud', default_value='256000', description='A2M12; see above for others'),
         arg('lidar_scan_mode', default_value='Standard', description='Standard, Boost or Sensitivity'),
-        arg('mcu_port', default_value='/dev/ttyACM0'),
+        arg('mcu_port', default_value='/dev/rover_mcu',
+            description='udev link from scripts/laptop_setup.sh; else /dev/serial/by-id/...'),
+        arg('mcu_protocol', default_value='drive',
+            description="cac: firmware/rover_base (V/S/E); drive: the team's ESP32 sketch (HELLO/DRIVE/STOP)"),
+        arg('swap_sides', default_value='false', description="MCU 'left' drives the right wheels (turns reversed)"),
+        arg('invert_left', default_value='false', description='left wheels run backwards when told forwards'),
+        arg('invert_right', default_value='false', description='right wheels run backwards when told forwards'),
+        arg('pwm_limit', default_value='80', description='mcu_protocol:=drive: max |pwm| sent, of 255'),
+        arg('max_wheel_speed', default_value='0.419',
+            description='mcu_protocol:=drive: wheel m/s at pwm 255 (50 rpm x 0.160 m wheel; measure it)'),
         arg('encoders', default_value='true', description='false: odometry dead-reckoned from commands'),
         arg('mapping', default_value='slam_toolbox', description='slam_toolbox, rtabmap or none'),
+        arg('lidar_yaw_deg', default_value='0',
+            description='lidar yaw on the mast; 180 if forward driving shows up as backward ICP odometry'),
         arg('lidar_tilt_deg', default_value='',
             description='lidar pitch, deg down; empty = 0 for slam_toolbox, 17 for rtabmap'),
         arg('realsense', default_value='', description='empty = on with rtabmap, off otherwise'),
         arg('profile', default_value='jetson', description="RTAB-Map settings: 'jetson' or 'pc'"),
         arg('lidar_range_max', default_value='0.0', description='RTAB-Map lidar range cap, m; the wall rule'),
         arg('database_path', default_value='~/.ros/rtabmap.db'),
+        arg('odom_source', default_value='wheel',
+            description='rtabmap odometry: wheel (EKF wheel+gyro), icp (lidar; best without encoders) or visual'),
         arg('nav', default_value='false', description='Nav2 + STVL (needs mapping:=rtabmap)'),
         arg('yolo', default_value='false'),
         arg('yolo_python', default_value='~/cac_ws/yolo_venv/bin/python',
