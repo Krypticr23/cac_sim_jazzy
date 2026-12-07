@@ -54,9 +54,12 @@ meets the ground about 2.9 m ahead, so rocks show up as bumps in the line and di
 
 ### 1. A replica of the competition arena
 
-`scripts/arena_layout.py` holds the rulebook's arena schematic in arena coordinates: a 9 x 5 m
-arena with starting, obstacle, excavation and construction zones, the 1.5 x 0.9 m berm target,
-the support column, the craters and the boulders. `scripts/gen_competition.py` turns that into
+`scripts/arena_layout.py` holds the **2027** rulebook's arena diagram in arena coordinates: a
+9 x 5 m arena with the starting zone top-left, the construction zone bottom-left (2 x 1.5 m, with
+the 1.25 x 0.9 m berm target), the obstacle zone across the middle and the 1.5 m excavation strip
+at the far east end, plus the craters and the boulders. So every cycle crosses the obstacle field
+twice. The diagram's drawing and its printed dimensions disagree; the module follows the print and
+says where. `scripts/gen_competition.py` turns that into
 `worlds/competition.sdf` and a matching heightmap. `--seed N` draws a new random obstacle
 layout.
 
@@ -226,15 +229,19 @@ exports above. Run the Python scripts from the repo directory, because they impo
 **1. Simulator** (Gazebo GUI opens; add `gui:=false` to run headless)
 
 ```bash
-ros2 launch cac_sim sim.launch.py world:=competition x:=-3.5 y:=-1.5 yaw:=0 route_markers:=false
+ros2 launch cac_sim sim.launch.py model:=cac_bot world:=competition x:=-3.5 y:=1.5 yaw:=0 \
+    route_markers:=false gate_stroke:=0.14 gate_jambs:=false
 ```
 
-**2. The material to dig** (69 cubes on the excavation pad, wait for "confirmed in world: 69")
+> The arena is the 2027 layout; the spawn is the middle of the starting zone. `gate_stroke:=0.14
+> gate_jambs:=false` is the what-if gate: the CAD gate as drawn lets no cubes out (see the front
+> gate notes in `urdf/cac_bot.urdf.xacro`).
+
+**2. The material to dig** (18 cubes on a pad in the excavation zone, wait for "confirmed in world: 18")
 
 ```bash
 cd ~/cac_ws/src/cac_sim
-python3 scripts/spawn_cubes.py --at 3.2 -1.4 --cols 5 --rows 3 --benches 3 \
-    --yaw -1.5708 --pad 2.2 -1.4 3.4 1.6
+python3 scripts/spawn_cubes.py --at 3.8 0.65 --cols 4 --rows 3 --benches 1 --pad 3.45 0.65 1.5 0.9
 ```
 
 **3. Mapping** (EKF + RTAB-Map with RealSense + lidar; opens `rtabmap_viz`)
@@ -246,10 +253,11 @@ ros2 launch cac_sim rtabmap.launch.py
 #   odom_source:=visual|icp    alternative odometry sources (wheel+gyro EKF is the default)
 ```
 
-**4. The mission** (2 cycles by default; prints the berm score at the end)
+**4. The mission** (start zone -> excavation -> construction zone; prints the berm score at the end)
 
 ```bash
-python3 scripts/competition_mission.py              # --cycles N to change
+python3 scripts/competition_mission.py --scoops 1 --cycles 1   # one scoop, one trip (~2.2 sim min)
+python3 scripts/competition_mission.py --scoops 4 --cycles 2   # full autonomy (2nd cycle untested on 2027)
 ```
 
 **5. Optional: YOLO and an RViz view of everything**

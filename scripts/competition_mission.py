@@ -1,43 +1,49 @@
 #!/usr/bin/env python3
 """
-Full competition run on the rulebook replica: leave the starting zone, cross
-the obstacle zone, dig in the excavation zone, carry the load to the berm
-target and unload it there, and repeat. Two or more such cycles is what the
-rulebook's Full Autonomy (600 pts) asks for. Scores the berm at the end the
-way the judges do: volume inside the 1.5 x 0.9 m target, per minute, per kg.
+Competition run on the 2027 rulebook replica (arena_layout.py), team CAD rover
+(urdf/cac_bot.urdf.xacro): leave the starting zone, cross the obstacle zone,
+scoop sand in the excavation zone at the far (east) end, carry it back across
+the obstacle zone to the construction zone by the start, and unload it on the
+berm target through the front gate. Scores the berm at the end the way the
+judges do: volume inside the 1.25 x 0.9 m target, per minute, per kg.
 
     python3 scripts/gen_competition.py && colcon build --packages-select cac_sim
-    ros2 launch cac_sim sim.launch.py world:=competition x:=-3.5 y:=-1.5 yaw:=0 route_markers:=false
-    python3 scripts/spawn_cubes.py --at 3.2 -1.4 --cols 5 --rows 3 --benches 3 --yaw -1.5708 --pad 2.2 -1.4 3.4 1.6
-    python3 scripts/competition_mission.py            # 2 cycles
+    ros2 launch cac_sim sim.launch.py model:=cac_bot world:=competition \
+        x:=-3.5 y:=1.5 yaw:=0 route_markers:=false gate_stroke:=0.14 gate_jambs:=false
+    python3 scripts/spawn_cubes.py --at 3.8 0.65 --cols 4 --rows 3 --benches 1 --pad 3.45 0.65 1.5 0.9
+    python3 scripts/competition_mission.py --model cac_bot --scoops 1 --cycles 1   # one scoop
+    python3 scripts/competition_mission.py --model cac_bot --scoops 4 --cycles 2   # full autonomy
 
-    # the team CAD (urdf/cac_bot.urdf.xacro): a 4-column pile, so each lane
-    # sits between two columns; see cac_bot_cycles(). The gate is at the front,
-    # as in the CAD (gate_side:=front, the default); for the rear-gate what-if
-    # add gate_side:=rear to the launch and --gate rear to the mission.
-    ros2 launch cac_sim sim.launch.py model:=cac_bot world:=competition x:=-3.5 y:=-1.5 yaw:=0 route_markers:=false
-    python3 scripts/spawn_cubes.py --at 3.2 -1.4 --cols 4 --rows 3 --benches 3 --yaw -1.5708 --pad 2.2 -1.4 3.4 1.6
-    python3 scripts/competition_mission.py --model cac_bot --scoops 4
+gate_stroke:=0.14 gate_jambs:=false is the what-if gate. The gate as drawn in the
+CAD (0.13 m stroke, 40 mm jambs) lets 0 cubes out: see the front gate section
+of the xacro.
 
-THE LAYOUT IS CHOSEN SO THE WORK CYCLE IS ONE STRAIGHT LINE. The pile sits
-in the excavation zone directly south of the berm target (both on arena
-x 7.7). The rover digs FACING SOUTH, so its rear gate points at the berm, and
-every cycle is: drive forward to the pile, dig, pour over the top into the
-hopper, reverse straight north onto the target, open the gate. No turns.
-Turning is this chassis's worst primitive (it pivots 0.30 m ahead of its
-origin and slides), and it does all of it once, on the way in. The pile is
-5 cubes across (one bucket width) and 9 deep, so each pass bites further
-into the same lane instead of changing lanes; the near face is re-measured
-before every pass.
+THE 2027 CYCLE (re-planned 2026-12-07; the 2026 one dug south of a berm on the
+same line). All in ARENA coordinates (SW corner origin, x east):
 
-Internally everything runs in a WORK FRAME rotated so the dig direction is
-+x, which lets the loader primitives of loader_mission.py (lane-holding along
-+x, the pivot-point steering) run unchanged.
+  out    start (1.0, 4.0) facing east, ease down onto the dig lane y = 3.15 and
+         run straight east along it. That line is clear of everything in the
+         schematic layout: nearest are the crater at (4.77, 2.14) (edge y 2.38)
+         and the boulder at (2.75, 4.22) (edge y 4.07); the rover spans y
+         2.89..3.41.
+  dig    the pile sits at x 8.14..8.46 in the excavation zone, between the
+         crater at (8.73, 2.26) and the boulder at (8.05, 4.03). The rover digs
+         FACING EAST, so the work frame below is the world frame.
+  carry  back off the pile, turn round (cac_bot turns in place: it pivots
+         0.035 m from its origin), run west along the lane to x 3.2, turn
+         south through the clear band x ~2.5 between the start and construction
+         zones, then west along y 0.75 (the berm centre line) into the
+         construction zone, nose first. The boulder at (3.28, 0.59) is why the
+         southward leg is at x 2.5 and not further east.
+  unload gate_unload(): gate open, agitate, creep back east as cubes come out,
+         never letting the drop line leave the target.
 
-EVALUATION HARNESS, NOT AUTONOMY: like loader_mission.py it servos on
-/ground_truth/pose and reads the cube positions from Gazebo. The travel path
-is a fixed list of waypoints for the schematic layout. Replacing those two
-with RTAB-Map localisation and a planner on the LiDAR map is the next step.
+EVALUATION HARNESS, NOT AUTONOMY: it servos on /ground_truth/pose and reads
+the cube positions from Gazebo, and the travel path is fixed waypoints for the
+schematic layout. Replacing those with RTAB-Map localisation and Nav2 on the
+LiDAR map is a separate step.
+
+The stand-in rover (model rover, rear gate) is not re-planned for 2027.
 """
 
 import argparse
@@ -55,36 +61,20 @@ import arena_layout as A
 import loader_mission as L
 from loader_mission import clamp, wrap
 
-DIG_HEADING = -math.pi / 2          # world yaw the rover digs along: south
+DIG_HEADING = 0.0                   # world yaw the rover digs along: east
 CW, SW = math.cos(-DIG_HEADING), math.sin(-DIG_HEADING)
 GRADE = 0.356                       # pad top, see spawn_cubes.py
-# Unload: the gate drops the load ~0.2-0.5 m behind the frame's rear edge
-# (-0.55 m), measured 2026-10-16 as "26-32 cubes behind the rover". So the
-# rover stands with base_footprint ~0.75 m short of the berm centre. That
-# put the first load mid-target; the stepped unload below drops close to the
-# lip instead, so the first cycle now backs in deeper (rear edge 0.10 m past
-# the centre) and later cycles fill the target north to south.
-UNLOAD_BACK = 0.45
-# The floor's low end is 0.10 m off the ground: exactly one cube. The first
-# cube out lands under the lip and makes a flat step level with the floor, the
-# next slides onto it and stops, and the rest queue behind (2026-10-17: 3, 5,
-# then 9 left aboard with a fixed 3 s open + 0.3 m creep). So the unload creeps
-# forward in steps WITH THE GATE OPEN, clearing room under the lip each time,
-# until the hopper is empty or the drop line would leave the berm target.
 UNLOAD_STEP = 0.08
-UNLOAD_SPREAD = 0.25
-# Later cycles must not back into the pile the earlier ones laid: reversing to
-# a fixed spot shoved 8 cubes out past the target's far edge (2026-10-17), and
-# pushing is bulldozing under the rules. The rear edge stops this far short of
-# the pile's nearest cube centre, and never creeps past the target's near edge.
+# Later cycles must not drive into the pile the earlier ones laid (pushing is
+# bulldozing under the rules): the gate's drop line stops this far short of the
+# pile's nearest cube centre.
 PILE_GAP = 0.12
 
-# Travel route for the PIVOT point, arena frame, for the schematic layout:
-# out of the start zone between markers 2 and 3, north of the crater at
-# (3.97, 2.16) and the column, along y 3.35 through the gap to the boulder
-# at (3.97, 4.60), into the construction zone, then a right-hand arc of
-# radius 0.8 that ends on the dig lane facing south.
-ARC_R = 0.8
+# Default dig lane and pile, arena m (see the docstring for why here).
+LANE_Y = 3.15
+CARRY_X = 3.2         # carry: leave the lane westward here, turning south
+BAND_X = 2.5          # the southward leg, between start and construction zones
+TURN_X = 7.0          # turn-round point on the lane after the scoop
 
 
 def to_work(wx, wy):
@@ -175,10 +165,9 @@ def near_face(cubes, rover, lane, half_w=0.22, min_group=1):
     """Work-x of the pile face nearest the rover, in this lane, among cubes
     still on the ground (not in or on the rover) IN THE EXCAVATION ZONE.
 
-    The zone test is not optional: the berm is on the same lane, and once it
-    holds cubes they are the "nearest face" in work-x. 2026-10-16, cycle 2 took
-    the berm at arena y 4.71 for the pile, set its approach at y 6.51, and
-    reversed the rover off the north edge of the arena."""
+    The zone test is not optional: cubes laid on the berm, or spilt on the
+    way, must never be taken for the pile (2026-10-16, on the 2026 layout,
+    cycle 2 took the berm for the pile and reversed off the arena)."""
     xs = [c[0] for c in cubes.values()
           if abs(c[1] - lane) < half_w and c[2] < GRADE + 0.25
           and not L.on_rover(rover, c)
@@ -202,44 +191,15 @@ def berm_near_edge(rover, cubes, strip, half_w=0.40):
     return max(xs) if xs else None
 
 
-def unload(node, lane, x_limit):
-    """Open the gate and creep forward in steps until the hopper is empty, the
-    creep reaches UNLOAD_SPREAD, or the rear edge would pass x_limit (the
-    target's near edge); shut the gate. Returns cubes still aboard."""
-    node.gate = L.GATE_OPEN
-    node.sleep(2.0)
-    x0 = node.pose[0]
-    while True:
-        rover, cubes = read_world_work()
-        left = sum(L.in_hopper(rover, c) for c in cubes.values())
-        why = ('empty' if left == 0 else 'spread limit' if node.pose[0] - x0 >= UNLOAD_SPREAD
-               else 'target edge' if node.pose[0] - L.FRAME_X + UNLOAD_STEP > x_limit else None)
-        if why:
-            break
-        x_next = node.pose[0] + UNLOAD_STEP
-        node.straight(0.08, lane, lambda p: p[0] >= x_next, timeout=5)
-        node.sleep(1.0)
-    node.gate = 0.0
-    node.sleep(1.5)
-    node.get_logger().info(f'unload stopped: {why}, crept {node.pose[0] - x0:.2f} m, {left} still aboard')
-    return left
-
-
 # ---------------------------------------------------------------- cac_bot
-# Its bucket holds one row of cubes, so a cycle is several scoops.
-# REAR gate (gate_side:=rear, what-if only): as the stand-in, reverse straight
-# up the lane onto the berm, open the gate, and creep forward off the load.
-# FRONT gate (the CAD as drawn, the default): the rover must FACE the berm to unload: back
-# up the lane, turn round short of the construction zone, drive in nose first,
-# open the gate and creep back out with it open so the load runs down the floor
-# onto the ground ahead. This chassis turns in place well (it pivots 0.035 m
-# from its origin and drifts 0.04-0.17 m per half turn, measured 2026-10-23),
-# unlike the stand-in, so two half turns a cycle are affordable.
-TURN_Y = 3.0          # front gate: arena y of the turn-round point on the lane, south of the construction zone
+# Its bucket holds one row of cubes, so a cycle is one or more scoops. The gate
+# is at the FRONT (the CAD as drawn), so it faces the berm to unload: drive in
+# nose first, open the gate, and creep back out with it open so the load runs
+# down the floor onto the ground ahead.
 GATE_DROP = 0.10      # cubes land about this far out from the gate face (gate stream)
 # The unload creeps back UNLOAD_STEP with an agitate() per step. 7 aboard took
 # 4 steps at 3 agitate reps and 8 at 2 (gate 0.16, 2026-10-24), so the creep may
-# run to 0.5 m, against the stand-in's 0.25; the target-edge stop still holds.
+# run to 0.5 m; the target-edge stop still holds.
 FRONT_SPREAD = 0.50
 AGITATE_REPS = 3
 STALL_SHAKES = 4      # agitations in a row that free nothing before giving up
@@ -325,7 +285,7 @@ def scoop(node, lane, q_dig, reach, push, log):
     node.arm_to(q_dig, 2.0)
     why = node.straight(0.15, lane, lambda p: p[0] + reach >= x_near + push,
                         stall=(1.5, 0.02))
-    log(f'  scoop at face arena y {work_to_arena(x_near, lane)[1]:.2f}: push ended {why}, '
+    log(f'  scoop at face arena x {work_to_arena(x_near, lane)[0]:.2f}: push ended {why}, '
         f'back wall {node.pose[0] + reach - x_near:+.3f} m past the face')
     node.arm_to(L.CARRY_Q, 2.0)
     node.straight(-0.15, lane, lambda p: p[0] <= x_app - 0.1, timeout=15)
@@ -342,15 +302,32 @@ def scoop(node, lane, q_dig, reach, push, log):
     return True
 
 
+def carry_route(lane_y, strip_y, x_from):
+    """Arena waypoints for the PIVOT point, lane -> construction zone, heading
+    west at the end along the unload strip (arena y)."""
+    pts = [(x_from, lane_y), (CARRY_X, lane_y), (BAND_X, lane_y - 0.6),
+           (BAND_X, strip_y + 0.6), (BAND_X - 0.35, strip_y + 0.05), (BAND_X - 0.6, strip_y)]
+    return pts
+
+
 def cac_bot_cycles(node, args, lane, q_dig, reach, t_start, log):
-    x_turn = arena_to_work(args.lane, TURN_Y)[0]
-    # first cycle: drop line 0.2 m inside the target's far edge
-    x_unload = arena_to_work(args.lane, A.BERM_TARGET[3] - 0.20)[0] + gate_reach() + GATE_DROP
-    x_berm_near = arena_to_work(args.lane, A.BERM_TARGET[2])[0]
     offs = [float(v) for v in args.unload_strips.split(',')]
+    x_turn = arena_to_work(TURN_X, args.lane)[0]
+    # first load: drop line on the berm centre; later ones queue east of it
+    x_unload = arena_to_work(A.BERM_CENTRE[0], 0)[0] + gate_reach() + GATE_DROP
+    x_berm_near = arena_to_work(A.BERM_TARGET[1], 0)[0]     # east edge: the drop never passes it
     results = []
     for k in range(args.cycles):
         log(f'--- cycle {k + 1}')
+        if k > 0:
+            # back out east and return along the reverse of the carry route
+            strip_a = A.BERM_CENTRE[1] + offs[min(k - 1, len(offs) - 1)]
+            back = list(reversed(carry_route(args.lane, strip_a, TURN_X)))
+            node.straight(-0.18, node.pose[1], lambda p: p[0] >= arena_to_work(BAND_X - 0.6, 0)[0],
+                          timeout=40, heading=math.pi)
+            node.align(0.0)
+            node.follow([arena_to_work(*p) for p in back[1:]] +
+                        [arena_to_work(TURN_X + 0.4, args.lane)])
         n_scoops = 0
         for _ in range(args.scoops):
             rover, cubes = read_world_work()
@@ -367,17 +344,22 @@ def cac_bot_cycles(node, args, lane, q_dig, reach, t_start, log):
             break
         log(f'  {n_scoops} scoops, {aboard} in the hopper')
         node.arm_to(L.TRAVEL_Q, 2.5)
-        strip = lane + offs[min(k, len(offs) - 1)]
+        # carry: back off the pile, turn round, drive back west and into the
+        # construction zone nose first
+        strip_a = A.BERM_CENTRE[1] + offs[min(k, len(offs) - 1)]
+        strip = arena_to_work(0, strip_a)[1]
+        node.straight(-0.18, lane, lambda p: p[0] <= x_turn, timeout=60)
+        node.align(math.pi)
+        t0 = node.now()
+        node.follow([arena_to_work(*p) for p in carry_route(args.lane, strip_a, TURN_X)],
+                    v=args.travel_v, look=args.travel_look, wmax=args.travel_wmax)
+        node.align(math.pi)
         edge = berm_near_edge(*read_world_work(), strip)
         x_stop = x_unload if edge is None else max(x_unload, edge + PILE_GAP + gate_reach() + GATE_DROP)
-        if L.GATE_FRONT:
-            # carry: back up the lane, turn round, drive in nose first
-            node.straight(-0.18, lane, lambda p: p[0] <= x_turn, timeout=60)
-            node.align(math.pi)
-            node.straight(0.18, strip, lambda p: p[0] <= x_stop, timeout=60, heading=math.pi)
-        else:
-            # carry: reverse straight up the lane onto the target
-            node.straight(-0.18, strip, lambda p: p[0] <= x_stop, timeout=60)
+        node.straight(0.15, strip, lambda p: p[0] <= x_stop, timeout=60, heading=math.pi)
+        ax, ay = work_to_arena(*node.pose[:2])
+        log(f'  carry done in {node.now() - t0:.0f} s sim: arena ({ax:.2f}, {ay:.2f}) '
+            f'[{A.zone_of(ax, ay)}], heading error {math.degrees(wrap(node.pose[2] - math.pi)):+.1f} deg')
         gate_unload(node, strip, x_berm_near)
         rover, cubes = read_world_work()
         left = sum(L.in_hopper(rover, c) for c in cubes.values())
@@ -386,12 +368,8 @@ def cac_bot_cycles(node, args, lane, q_dig, reach, t_start, log):
         results.append((aboard, left, n, vol, mins))
         log(f'cycle {k + 1} done: {aboard} carried, {left} stuck in the hopper, '
             f'berm target now holds {n} cubes = {vol:.0f} cm3 at {mins:.1f} min sim')
-        if L.GATE_FRONT:
-            # back out to the turn point and face the pile again
-            node.straight(-0.18, strip, lambda p: p[0] >= x_turn, timeout=60, heading=math.pi)
-            node.align(0.0)
-            node.straight(0.15, lane, lambda p: p[0] >= x_turn + 0.3, timeout=20)
-        # (rear gate: the next scoop() drives forward from here, back onto the lane)
+    # clear of the load, so the berm stands on its own at the end
+    node.straight(-0.15, node.pose[1], lambda p: p[0] >= x_berm_near + gate_reach() + 0.25, timeout=20, heading=math.pi)
     return results
 
 
@@ -412,21 +390,21 @@ def rover_mass():
     return sum(float(m) for m in re.findall(r'<mass value="([0-9.eE+-]+)"', urdf))
 
 
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--model', default='rover', choices=['rover', 'cac_bot'],
-                    help='which urdf/<model>.urdf.xacro is in the sim (sim.launch.py model:=)')
-    ap.add_argument('--gate', default='front', choices=['front', 'rear'],
-                    help="cac_bot only: its gate_side in the sim (sim.launch.py gate_side:=)")
+    ap.add_argument('--model', default='cac_bot', choices=['cac_bot'],
+                    help='which urdf/<model>.urdf.xacro is in the sim (sim.launch.py model:=); '
+                         'the stand-in rover is not re-planned for 2027')
     ap.add_argument('--scoops', type=int, default=3,
-                    help='cac_bot only: dig-and-dump scoops per cycle (its bucket takes one row)')
+                    help='dig-and-dump scoops per cycle (the bucket takes one row)')
     ap.add_argument('--hopper-cap', type=int, default=6,
-                    help='cac_bot only: stop scooping at this many aboard. 2026-10-24: the scoop '
+                    help='stop scooping at this many aboard. 2026-10-24: the scoop '
                          'that took it from 4 past 6 lifted 4, delivered 2 and spilt 2 on the lane, '
                          'and the next two scoops then went for those strays and got nothing')
-    ap.add_argument('--lane', type=float, default=A.BERM_CENTRE[0],
-                    help='arena x of the dig lane; the pile and the berm sit on it')
+    ap.add_argument('--lane', type=float, default=LANE_Y,
+                    help='arena y of the dig lane: the pile centre (between two cube columns)')
     ap.add_argument('--cycles', type=int, default=2,
                     help='dig-carry-unload cycles; 2 is the team plan (and the rulebook minimum for Full Autonomy)')
     ap.add_argument('--cube', type=float, default=0.10)
@@ -435,23 +413,16 @@ def main():
     ap.add_argument('--travel-v', type=float, default=0.20, help='travel speed, m/s')
     ap.add_argument('--travel-look', type=float, default=0.45, help='pure pursuit look-ahead, m')
     ap.add_argument('--travel-wmax', type=float, default=0.8, help='travel turn-rate cap, rad/s')
-    ap.add_argument('--arc-r', type=float, default=ARC_R, help='radius of the turn onto the lane, m')
-    ap.add_argument('--run-in', type=float, default=0.5, help='straight track down the lane after the arc, m')
-    ap.add_argument('--travel-only', action='store_true', help='stop after the travel (tuning runs)')
-    ap.add_argument('--unload-strips', default=None,
-                    help="arena-x offset from the dig lane of each cycle's unload strip; the last one "
-                         'repeats. One strip holds ~31 cubes (runs 9-13: 30-32; cycle 2 stopped at the '
-                         'target edge with 11 aboard); the target is 1.5 m wide, the gate 0.6. West, '
-                         'because east of the lane the rover would pass 2 cm from the boulder at (8.75, 2.45)')
+    ap.add_argument('--travel-only', action='store_true', help='stop after the outbound travel (tuning runs)')
+    ap.add_argument('--unload-strips', default='0,0.30',
+                    help="arena-y offset from the berm centre of each cycle's unload strip; the last "
+                         'one repeats. The gate opening is 0.22-0.30 m wide, the target 0.9 m deep')
     ap.add_argument('--skip-travel', action='store_true',
-                    help='start from wherever the rover is, already on the lane')
+                    help='start from wherever the rover is, already on the lane facing east')
     args = ap.parse_args()
-    L.use_model(args.model, args.gate)
+    L.use_model(args.model, 'front')
     if args.floor_depth is None:
         args.floor_depth = L.FLOOR_DEPTH
-    if args.unload_strips is None:
-        # cac_bot's gate opening is 0.22-0.30 m wide against the stand-in's 0.6
-        args.unload_strips = '0,-0.30' if L.MODEL == 'cac_bot' else '0,-0.45'
 
     rclpy.init()
     node = CompetitionLoader()
@@ -465,33 +436,18 @@ def main():
     mass = rover_mass()
     t_start = node.now()
 
-    lane = arena_to_work(args.lane, 0.0)[1]          # work y of the lane
-    x_unload = arena_to_work(args.lane, A.BERM_CENTRE[1] - UNLOAD_BACK)[0]
-    # The rear edge may run 0.08 m PAST the target's near edge: cubes leave the
-    # lip and land 0.13 m+ behind it (run 12: all 31 inside, nearest 0.18 m
-    # in from the edge with the old -0.05 m margin).
-    x_berm_near = arena_to_work(args.lane, A.BERM_TARGET[2])[0] + 0.08
+    lane = arena_to_work(0.0, args.lane)[1]          # work y of the lane
     q_dig, reach = L.dig_geometry(args.floor_depth)
     ax, ay = work_to_arena(*node.pose[:2])
     log(f'rover {mass:.2f} kg, start arena ({ax:.2f}, {ay:.2f}) [{A.zone_of(ax, ay)}], '
-        f'lane arena x {args.lane:.2f}, unload at arena y {A.BERM_CENTRE[1] - UNLOAD_BACK:.2f}')
+        f'dig lane arena y {args.lane:.2f}, berm target centre {A.BERM_CENTRE}')
 
     # ---------------------------------------------------------------- travel
     node.arm_to(L.TRAVEL_Q, 2.5)
     if not args.skip_travel:
-        lx = args.lane
-        cy = A.BERM_CENTRE[1] - 0.75 - L.PIVOT_X   # arc end, pivot y (route tuned for this)
-        R = args.arc_r
-        route = [(2.6, 1.5), (3.3, 3.2), (3.9, 3.35), (5.2, 3.35),
-                 (lx - R - 0.5, cy + R)]
-        route += [(lx - R + R * math.sin(a), cy + R * math.cos(a))
-                  for a in [k * math.pi / 2 / 12 for k in range(13)]]
-        # Run on down the lane past the arc. Pure pursuit cuts the arc and
-        # finishes it late: ending AT the arc's end left the rover 10-34 deg off
-        # heading and 0.12-0.24 m off the lane (2026-10-16, two runs), with no
-        # room left to straighten. 0.5 m of straight track takes that out, and
-        # the cycle then backs up the lane, lane-holding, to its approach point.
-        route += [(lx, cy - args.run_in)]
+        # ease off the start zone onto the lane, then straight east; stop well
+        # short of the pile: scoop() makes the final approach on the lane
+        route = [(ax, ay), (ax + 1.0, ay - 0.25), (ax + 2.0, args.lane), (TURN_X, args.lane)]
         t0 = node.now()
         node.follow([arena_to_work(*p) for p in route], v=args.travel_v,
                     look=args.travel_look, wmax=args.travel_wmax)
@@ -508,54 +464,7 @@ def main():
         return
 
     # ---------------------------------------------------------------- cycles
-    results = []
-    cac_bot = L.MODEL == 'cac_bot'
-    if cac_bot:
-        results = cac_bot_cycles(node, args, lane, q_dig, reach, t_start, log)
-    for k in range(0 if cac_bot else args.cycles):
-        rover, cubes = read_world_work()
-        x_near = near_face(cubes, rover, lane)
-        if x_near is None:
-            log('no cubes left in the lane; stopping')
-            break
-        x_app = x_near - 0.15 - reach - L.bucket_length()
-        # Never drive to an approach the rover cannot stand on: whole frame
-        # inside the arena, with 0.1 m to spare.
-        app_y = work_to_arena(x_app, lane)[1]
-        if not 0.65 < app_y < A.ARENA_Y - 0.65:
-            log(f'approach at arena y {app_y:.2f} is outside the arena; stopping')
-            break
-        log(f'--- cycle {k + 1}: near face at arena y '
-            f'{work_to_arena(x_near, lane)[1]:.2f}, approach at {work_to_arena(x_app, lane)[1]:.2f}')
-        node.arm_to(L.CARRY_Q, 2.0)
-        if node.pose[0] > x_app:
-            node.straight(-0.15, lane, lambda p: p[0] <= x_app, timeout=30)
-        node.straight(0.18, lane, lambda p: p[0] >= x_app, timeout=40)
-        node.arm_to(q_dig, 2.5)
-        why = node.straight(0.15, lane, lambda p: p[0] + reach >= x_near + args.push,
-                            stall=(1.5, 0.02))
-        log(f'push ended: {why}, back wall {node.pose[0] + reach - x_near:+.3f} m past the face')
-        node.arm_to(L.CARRY_Q, 3.0)          # lift; the fixed bucket curls with it
-        node.straight(-0.15, lane, lambda p: p[0] <= x_app - 0.2, timeout=15)
-        node.dump()                          # over the top into the hopper
-        node.sleep(1.0)
-        rover, cubes = read_world_work()
-        aboard = sum(L.in_hopper(rover, c) for c in cubes.values())
-        # carry: reverse straight up the lane onto the berm target
-        node.arm_to(L.TRAVEL_Q, 2.5)
-        offs = [float(v) for v in args.unload_strips.split(',')]
-        strip = lane + offs[min(k, len(offs) - 1)]     # arena x -> work y, same sign
-        edge = berm_near_edge(*read_world_work(), strip)
-        x_stop = x_unload if edge is None else max(x_unload, edge + PILE_GAP + L.FRAME_X)
-        node.straight(-0.15, strip, lambda p: p[0] <= x_stop, timeout=60)
-        unload(node, strip, x_berm_near)
-        rover, cubes = read_world_work()
-        left = sum(L.in_hopper(rover, c) for c in cubes.values())
-        n, vol = berm_score(rover, cubes, args.cube)
-        mins = (node.now() - t_start) / 60
-        results.append((aboard, left, n, vol, mins))
-        log(f'cycle {k + 1} done: {aboard} carried, {left} stuck in the hopper, '
-            f'berm target now holds {n} cubes = {vol:.0f} cm3 at {mins:.1f} min sim')
+    results = cac_bot_cycles(node, args, lane, q_dig, reach, t_start, log)
 
     node.arm_to(L.TRAVEL_Q, 2.5)
     log('cycle | carried | stuck in hopper | in target | volume cm3 | t min')
