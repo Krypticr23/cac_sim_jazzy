@@ -4,7 +4,7 @@ Draw the rulebook ZONES on the map in RViz, so whoever places waypoints can see
 where the starting, obstacle, excavation and construction zones and the berm
 target are. /arena/zones, visualization_msgs/MarkerArray, latched.
 
-    python3 scripts/arena_overlay.py --start 1.0 1.0 0     # arena x y deg of the start pose
+    python3 scripts/arena_overlay.py --start 1.0 4.0 0     # arena x y deg of the start pose
 
 Zones only, never obstacles: those are re-placed at random before every attempt
 and the rulebook (Autonomy Rules 6) forbids loading their locations. The zones
@@ -28,19 +28,19 @@ import arena_layout as A
 ZONES = [
     ('arena', (0.0, A.ARENA_X, 0.0, A.ARENA_Y), (0.8, 0.8, 0.8)),
     ('start', A.START, (0.2, 0.9, 0.2)),
-    ('obstacle | excavation', (A.OBSTACLE[1], A.OBSTACLE[1], 0.0, A.ARENA_Y), (1.0, 0.6, 0.1)),
+    ('obstacle | excavation', (A.EXCAVATION_X0, A.EXCAVATION_X0, 0.0, A.ARENA_Y), (1.0, 0.6, 0.1)),
     ('construction', A.CONSTRUCTION, (0.3, 0.6, 1.0)),
     ('berm target', A.BERM_TARGET, (1.0, 0.2, 0.2)),
 ]
 LABELS = [
-    ('START', 1.0, 1.0), ('OBSTACLE ZONE', 2.6, 2.6), ('EXCAVATION ZONE', 6.0, 1.5),
-    ('CONSTRUCTION', 7.7, 3.3), ('BERM TARGET', A.BERM_CENTRE[0], A.BERM_CENTRE[1]),
+    ('START', 1.0, 4.0), ('OBSTACLE ZONE', 4.5, 3.2), ('EXCAVATION ZONE', 8.25, 3.2),
+    ('CONSTRUCTION', 1.0, 1.35), ('BERM TARGET', A.BERM_CENTRE[0], A.BERM_CENTRE[1]),
 ]
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--start', type=float, nargs=3, default=[1.0, 1.0, 0.0], metavar=('X', 'Y', 'YAW'))
+    ap.add_argument('--start', type=float, nargs=3, default=[1.0, 4.0, 0.0], metavar=('X', 'Y', 'YAW'))
     ap.add_argument('--real', action='store_true', help='wall clock (real rover)')
     a, _ = ap.parse_known_args()        # tolerate --ros-args from a launch file
     sx, sy, syaw = a.start[0], a.start[1], math.radians(a.start[2])

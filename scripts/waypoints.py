@@ -4,12 +4,12 @@ Remote waypoint commander: type where the rover should go, Nav2 takes it there.
 
     python3 scripts/waypoints.py                    # sim
     python3 scripts/waypoints.py --real             # real rover, from the control laptop
-    python3 scripts/waypoints.py --start 1.2 0.8 90 # where the rover started, arena x y deg
+    python3 scripts/waypoints.py --start 1.2 3.8 90 # where the rover started, arena x y deg
 
 At the prompt:
 
     go berm                     a named waypoint from config/waypoints.yaml
-    go 7.7 3.6 -90              arena x, y, heading in degrees
+    go 8.2 2.5 0                arena x, y, heading in degrees
     go excavation dig_lane      several in a row (NavigateThroughPoses)
     stop                        cancel the current goal (the rover stops)
     where                       current pose, arena frame
@@ -147,7 +147,7 @@ def parse_targets(words, named):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--start', type=float, nargs=3, default=[1.0, 1.0, 0.0], metavar=('X', 'Y', 'YAW'),
+    ap.add_argument('--start', type=float, nargs=3, default=[1.0, 4.0, 0.0], metavar=('X', 'Y', 'YAW'),
                     help='start pose in arena coordinates, deg')
     ap.add_argument('--file', default=DEFAULT_FILE, help='named waypoints YAML')
     ap.add_argument('--real', action='store_true', help='wall clock (real rover)')

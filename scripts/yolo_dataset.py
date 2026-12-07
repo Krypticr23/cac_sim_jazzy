@@ -151,8 +151,6 @@ def main():
     boulders = boulders_from(open(os.path.join(pkg, 'worlds', 'competition.sdf')).read())
     for i in range(args.extra):
         x, y = prng.uniform(0.3, 8.7), prng.uniform(0.3, 4.7)
-        if math.hypot(x - A.COLUMN[0], y - A.COLUMN[1]) < 0.5:
-            continue
         sdf = G.boulder(100 + i, x, y, prng.uniform(0.15, 0.20), prng)
         sdf = '<sdf version="1.9">' + sdf + '</sdf>'
         spawn(f'boulder_{100 + i}', sdf)       # fails harmlessly if already there

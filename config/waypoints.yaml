@@ -1,17 +1,21 @@
-# Named waypoints for scripts/waypoints.py, in ARENA coordinates (rulebook
-# schematic: origin at the starting-zone corner, x along the 9 m length, y
-# across the 5 m width), heading in degrees (0 = +x, 90 = +y).
+# Named waypoints for scripts/waypoints.py, in ARENA coordinates (2027 rulebook
+# diagram, scripts/arena_layout.py: origin at the arena's south-west corner, x
+# along the 9 m length, y across the 5 m width, north up), heading in degrees
+# (0 = +x, 90 = +y). Starting zone top-left, construction zone bottom-left,
+# excavation zone the 1.5 m strip at the east end.
 #
 # Only zones go here, never obstacles: the rulebook (Autonomy Rules 6) forbids
 # uploading obstacle locations, and boulders and craters are re-placed at random
-# before every attempt anyway. Nav2 plans around what the rover itself sees.
+# before every run anyway. Nav2 plans around what the rover itself sees.
 #
-# dig_lane / berm match scripts/competition_mission.py (lane x 7.7, unload with
-# the rear gate over the target centre). Re-check them against the real arena
-# and the real pile before a run.
+# 2026-12-07: moved to the 2027 layout. dig_lane / berm are first guesses for
+# cac_bot (front bucket, front gate, so it drives in nose first both ways), NOT
+# yet matched to a mission: competition_mission.py still runs the 2026 cycle.
+# The berm centre itself is only "approximate"; judges give it on the day.
 waypoints:
-  start:         [1.00, 1.00,   0]   # middle of the 2 x 2 m starting zone
-  start_exit:    [1.70, 1.00,   0]   # nose at the starting zone's east edge
-  excavation:    [5.30, 2.50,   0]   # just inside the excavation zone, mid-width
-  dig_lane:      [7.70, 3.40, -90]   # facing south down the dig lane, short of the pile
-  berm:          [7.70, 3.75, -90]   # facing south, rear gate over the berm target
+  start:         [1.00, 4.00,   0]   # middle of the 2 x 2 m starting zone
+  start_exit:    [1.70, 4.00,   0]   # nose at the starting zone's east edge
+  excavation:    [7.80, 2.50,   0]   # just inside the excavation zone, mid-width
+  dig_lane:      [7.60, 2.50,   0]   # facing east into the excavation strip
+  construction:  [2.40, 0.75, 180]   # east of the construction zone, facing west
+  berm:          [1.45, 0.75, 180]   # facing west, front gate over the berm target centre

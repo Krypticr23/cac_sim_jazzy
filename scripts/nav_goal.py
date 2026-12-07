@@ -2,7 +2,7 @@
 """
 Send Nav2 a goal in ARENA coordinates and, in the sim, score the drive against
 ground truth: did it arrive, how long, and how close did the rover's footprint
-come to each boulder, crater and the column (from scripts/arena_layout.py).
+come to each boulder and crater (from scripts/arena_layout.py).
 
     python3 scripts/nav_goal.py 7.7 3.6 -90               # arena x, y, heading deg
     python3 scripts/nav_goal.py 7.7 3.6 -90 --log nav.csv # + truth/map path, 2 Hz
@@ -114,8 +114,7 @@ def main():
               f'{math.hypot(x - a.x, y - a.y):.2f} m and '
               f'{abs(math.degrees(math.atan2(math.sin(yaw - math.radians(a.yaw)), math.cos(yaw - math.radians(a.yaw))))):.0f} deg off')
         things = ([('boulder', b[0], b[1], b[2]) for b in A.SCHEMATIC_BOULDERS]
-                  + [('crater', c[0], c[1], c[2]) for c in A.SCHEMATIC_CRATERS]
-                  + [('column', *A.COLUMN)])
+                  + [('crater', c[0], c[1], c[2]) for c in A.SCHEMATIC_CRATERS])
         worst = []
         for kind, cx, cy, r in things:
             g = min(rect_circle_gap(px, py, pyaw, cx, cy, r) for _, px, py, pyaw in n.path)
