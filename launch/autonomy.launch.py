@@ -42,9 +42,11 @@ SCRIPTS = os.path.normpath(os.path.join(HERE, '..', 'scripts'))
 def launch_setup(context):
     a = {k: LaunchConfiguration(k).perform(context) for k in
          ('variant', 'seed', 'run_dir', 'gui', 'mission', 'mission_delay', 'evaluate', 'cycles',
-          'scoops', 'time_limit', 'rtabmap_profile')}
+          'scoops', 'time_limit', 'rtabmap_profile', 'tag_family')}
     run_dir = os.path.expanduser(a['run_dir'] or f'/tmp/cac_runs/{a["variant"]}_{a["seed"]}')
     sys.path.insert(0, SCRIPTS)
+    # the world's tag textures (gen_competition reads it at import) and the localizer
+    os.environ['CAC_TAG_FAMILY'] = a['tag_family']
     import arena_variants as V      # noqa: E402
     lay = V.make_variant(a['variant'], int(a['seed']), run_dir)
     s, p = lay['start'], lay['pile']
@@ -65,7 +67,8 @@ def launch_setup(context):
             PythonLaunchDescriptionSource(os.path.join(HERE, 'nav.launch.py')),
             launch_arguments={'model': 'cac_bot', 'use_sim_time': 'true'}.items()),
         ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'marker_localizer.py'),
-                            '--ros-args', '-p', 'use_sim_time:=true'], output='screen'),
+                            '--ros-args', '-p', 'use_sim_time:=true',
+                            '-p', f'tag_family:={a["tag_family"]}'], output='screen'),
         ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'crater_detector.py'),
                             '--ros-args', '-p', 'use_sim_time:=true'], output='screen'),
         # no sim time: a fixed band on a wall-clock timer (see arena_keepout.py)
@@ -108,5 +111,6 @@ def generate_launch_description():
         arg('scoops', default_value='2'),
         arg('time_limit', default_value='600'),
         arg('rtabmap_profile', default_value='pc'),
+        arg('tag_family', default_value='aruco', description='aruco (DICT_4X4_50) or apriltag (tag36h11)'),
         OpaqueFunction(function=launch_setup),
     ])

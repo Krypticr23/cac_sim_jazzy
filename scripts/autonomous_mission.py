@@ -275,10 +275,10 @@ class AutoLoader(L.Loader):
                 return False
         return True
 
-    def free_behind(self, max_d=2.0):
-        """Metres the rover can reverse before its rear comes within 0.1 m of a LETHAL cell of
-        Nav2's global costmap (what has been mapped: boulders, craters, the keep-out band),
-        or max_d. None if the costmap or TF is not available."""
+    def lethal_probe(self):
+        """A function (arena x, y) -> True on a LETHAL cell of Nav2's global costmap (what has
+        been mapped: boulders, craters, the keep-out band), or None if the costmap or TF is
+        not available."""
         if not self.costmap_cli.service_is_ready():
             return None
         fut = self.costmap_cli.call_async(GetCostmap.Request())
@@ -294,18 +294,52 @@ class AutoLoader(L.Loader):
         except TransformException:
             return None
         grid = np.frombuffer(bytes(m.data), dtype=np.uint8).reshape(md.size_y, md.size_x)
+
+        def lethal(ax, ay):
+            q = T @ np.array([ax, ay, 0.0, 1.0])
+            i = int((q[0] - md.origin.position.x) / md.resolution)
+            j = int((q[1] - md.origin.position.y) / md.resolution)
+            return 0 <= i < md.size_x and 0 <= j < md.size_y and grid[j, i] == 254
+        return lethal
+
+    def free_behind(self, max_d=2.0):
+        """Metres the rover can reverse before its rear comes within 0.1 m of a lethal cell
+        (lethal_probe), or max_d. None if the costmap or TF is not available."""
+        lethal = self.lethal_probe()
+        if lethal is None:
+            return None
         x, y, th = self.pose
         c, s_ = math.cos(th), math.sin(th)
         for d in np.arange(0.0, max_d + 1e-6, 0.05):
             bx = self.REAR - 0.05 - d               # body x of the probe line, behind the rear
             for fy in np.linspace(-self.HALF_W, self.HALF_W, 7):
-                ax, ay = x + c * bx - s_ * fy, y + s_ * bx + c * fy
-                q = T @ np.array([ax, ay, 0.0, 1.0])
-                i = int((q[0] - md.origin.position.x) / md.resolution)
-                j = int((q[1] - md.origin.position.y) / md.resolution)
-                if 0 <= i < md.size_x and 0 <= j < md.size_y and grid[j, i] == 254:
+                if lethal(x + c * bx - s_ * fy, y + s_ * bx + c * fy):
                     return max(0.0, d - 0.10)
         return max_d
+
+    # the referee's body box (evaluate_run.BODY: front, rear, half-width), + a margin
+    BODY_F, BODY_R, BODY_HW, SWEEP_MARGIN = 0.50, -0.25, 0.27, 0.08
+
+    def turn_clear(self, yaw):
+        """True if turning in place from the current heading to `yaw` keeps the body box
+        (+ SWEEP_MARGIN) off every lethal cell, checked every 0.05 rad of the sweep. True
+        too when the costmap is unavailable (nothing known against it). 2026-12-14,
+        crowded seed 1: the pile look-around at (6.9, 1.4) turned the corners into two
+        boulders 0.55-0.6 m away, three contacts, in two runs in a row."""
+        lethal = self.lethal_probe()
+        if lethal is None:
+            return True
+        x, y, th0 = self.pose
+        m = self.SWEEP_MARGIN
+        d = math.atan2(math.sin(yaw - th0), math.cos(yaw - th0))
+        pts = [(bx, by) for bx in np.linspace(self.BODY_R - m, self.BODY_F + m, 9)
+               for by in np.linspace(-self.BODY_HW - m, self.BODY_HW + m, 6)]
+        for k in range(int(abs(d) / 0.05) + 2):
+            th = th0 + d * min(1.0, k * 0.05 / max(abs(d), 1e-6))
+            c, s_ = math.cos(th), math.sin(th)
+            if any(lethal(x + c * bx - s_ * by, y + s_ * bx + c * by) for bx, by in pts):
+                return False
+        return True
 
     def straight(self, v, lane_y, until, timeout=30, stall=None, heading=0.0):
         """Loader.straight, but a REVERSE move also ends when the rear would come within
@@ -417,7 +451,7 @@ class AutoLoader(L.Loader):
                 # schematic seed 1: 175 s dithering 0.2 m from the berm approach.
                 if math.hypot(self.pose[0] - x, self.pose[1] - y) < 0.25:
                     t_near = t_near or self.now()
-                    if self.now() - t_near > 6.0:
+                    if self.now() - t_near > 3.0:
                         gh.cancel_goal_async()
                         arrived = True
                         break
@@ -529,6 +563,10 @@ def find_pile(node, log, ys=(2.5, 3.6, 1.4)):
         if not node.nav_to(6.9, y, 0.0):
             continue
         for yaw in (0.0, 0.6, -0.6):
+            if not node.turn_clear(yaw):
+                node.event('safety', f'look heading {math.degrees(yaw):.0f} deg skipped at '
+                                     f'({node.pose[0]:.2f}, {node.pose[1]:.2f}): the turn would hit a mapped obstacle')
+                continue
             node.align(yaw, timeout=12)
             node.stop(0.8)
             node.look_for_pile(finder, 2.0)
@@ -648,7 +686,10 @@ def main():
     ap.add_argument('--scoops', type=int, default=2, help='scoops per cycle')
     ap.add_argument('--time-limit', type=float, default=600.0, help='run time, s (prelims 10 min)')
     ap.add_argument('--cycle-estimate', type=float, default=220.0,
-                    help='s; another cycle starts only if this much time is left')
+                    help='s; the least time left for another cycle (the measured length of the '
+                         'last one, + --cycle-margin, counts if longer)')
+    ap.add_argument('--cycle-margin', type=float, default=25.0,
+                    help='s added to the last cycle\'s measured length before starting another')
     ap.add_argument('--unload-strips', default='0,0.30')
     ap.add_argument('--push', type=float, default=0.03)
     ap.add_argument('--real', action='store_true', help='wall clock (the real rover), not /clock')
@@ -691,14 +732,29 @@ def main():
             pile = find_pile(node, log)
         ok = pile is not None
     k = 0
+    last = None             # (cycle length s, s per scoop) of the last cycle, measured
     while ok and k < args.cycles:
         left = args.time_limit - (node.now() - node.t0)
-        if k > 0 and left < args.cycle_estimate:
-            node.event('cycle', f'{left:.0f} s left < {args.cycle_estimate:.0f}: no cycle {k + 1}')
-            break
+        scoops = args.scoops
+        if k > 0:
+            # Start another cycle only if it can END inside the time limit: a fixed
+            # 220 s let cycle 2 start with 266 s left and take 272 (finished at 606 s,
+            # random seed 1, 2026-12-14). If a full cycle will not fit, one with fewer
+            # scoops may (each scoop ~40 s).
+            need = max(args.cycle_estimate, last[0] + args.cycle_margin)
+            while scoops > 1 and left < need:
+                scoops -= 1
+                need -= last[1]
+            if left < need:
+                node.event('cycle', f'{left:.0f} s left < {need:.0f} needed: no cycle {k + 1}')
+                break
+            if scoops < args.scoops:
+                node.event('cycle', f'{left:.0f} s left: cycle {k + 1} with {scoops} scoop(s), needs ~{need:.0f} s')
         node.cycle = k + 1
         node.set_state('DIG')
-        n = dig(node, pile, args.scoops, q_dig, reach, args.push, log)
+        t_cyc = node.now()
+        n = dig(node, pile, scoops, q_dig, reach, args.push, log)
+        dig_s = node.now() - t_cyc
         if n == 0 and args.time_limit - (node.now() - node.t0) > args.cycle_estimate:
             # the lane is dug out or the pile was misjudged: look again (from the
             # look-out nearest the old lane first) and try once more
@@ -717,7 +773,10 @@ def main():
             node.event('cycle', f'cycle {k + 1}: carry failed')
             break
         node.cycles_done = k + 1
-        node.event('cycle', f'cycle {k + 1} done at {node.now() - node.t0:.0f} s')
+        # per scoop ~ the dig phase over (scoops + the approach, about one scoop's time)
+        last = (node.now() - t_cyc, dig_s / (n + 1))
+        node.event('cycle', f'cycle {k + 1} done at {node.now() - node.t0:.0f} s '
+                            f'(took {last[0]:.0f} s, ~{last[1]:.0f} s a scoop)')
         k += 1
     node.arm_to(L.TRAVEL_Q, 2.0)
     node.stop()

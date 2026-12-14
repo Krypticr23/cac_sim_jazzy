@@ -19,7 +19,8 @@ white quiet-zone border, without which detection is unreliable.
 Usage:
     python3 gen_markers.py [--ids 0 1 2 3 4 5 6] [--px 800]
 
-IDs 0-3 are the four competition markers on the starting-zone perimeter.
+IDs 0-1 are the two competition markers in use (gen_competition.MARKERS; 2 and 3 were
+the other two rulebook spots, now unused).
 IDs 4-6 are the A/B/C route markers used by the marker-navigation demo, which
 is NOT rule-legal (see models/route_markers/model.sdf) and is spawned only when
 sim.launch.py is given route_markers:=true.
@@ -32,6 +33,10 @@ import cv2
 import numpy as np
 
 DICT = cv2.aruco.DICT_4X4_50
+# Tag families: the texture file is <family>_<id>.png. AprilTag 36h11 is the other
+# common choice (stronger error correction, so fewer false IDs; a finer grid, so it
+# decodes at shorter range for the same printed size).
+FAMILIES = {'aruco': cv2.aruco.DICT_4X4_50, 'apriltag': cv2.aruco.DICT_APRILTAG_36h11}
 BORDER_FRACTION = 0.18   # white quiet zone as a fraction of marker side
 
 
@@ -54,12 +59,14 @@ def main():
     ap.add_argument("--ids", type=int, nargs="+", default=[0, 1, 2, 3, 4, 5, 6])
     ap.add_argument("--px", type=int, default=800, help="marker side in pixels")
     ap.add_argument("--out", default=default_out)
+    ap.add_argument("--family", choices=sorted(FAMILIES), default="aruco",
+                    help="aruco = DICT_4X4_50 (default), apriltag = tag36h11")
     args = ap.parse_args()
 
     out_dir = os.path.abspath(args.out)
     os.makedirs(out_dir, exist_ok=True)
 
-    aruco_dict = cv2.aruco.getPredefinedDictionary(DICT)
+    aruco_dict = cv2.aruco.getPredefinedDictionary(FAMILIES[args.family])
     border_px = int(args.px * BORDER_FRACTION)
 
     for marker_id in args.ids:
@@ -69,7 +76,7 @@ def main():
         )
         canvas[border_px:border_px + args.px, border_px:border_px + args.px] = img
 
-        path = os.path.join(out_dir, f"aruco_{marker_id}.png")
+        path = os.path.join(out_dir, f"{args.family}_{marker_id}.png")
         cv2.imwrite(path, canvas)
         print(f"wrote {path}")
 

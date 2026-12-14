@@ -51,7 +51,7 @@ together.
 
 Then switch to 'visual' and watch it break, because on dry tilled sand it
 probably will. That failure is the interesting part: it tells you how much
-your localisation depends on the boulders, the column and the four markers
+your localisation depends on the boulders, the column and the two markers
 rather than on ground texture. On the real arena wheel odometry will also be
 worse than sim, because sand slip is not modelled well.
 

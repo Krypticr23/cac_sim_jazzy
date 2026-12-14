@@ -62,9 +62,17 @@ FLIP_ROWS = True
 MARKERS = [
     (0, 0.04, 4.00, 0.0),               # west wall, facing east
     (1, 1.00, 3.05, math.pi / 2),       # south edge of the start zone, facing in
-    (2, 1.95, 4.75, math.pi),           # east edge, facing in; see MARKER CLEARANCE
-    (3, 1.95, 3.05, -math.pi / 4),      # SE corner, facing out over the field
 ]
+# TWO tags (2026-12-14, the team's choice; the rulebook allows up to 4). These two
+# because the camera actually sees them: over 7 runs' ground-truth traces (1 Hz),
+# tag 0 was in view and facing the camera 261 s, tag 1 209 s, BOTH at once 146 s
+# (a two-tag fix pins yaw: they are on different walls); the dropped ones were
+# 2 (1.95, 4.75, facing west) 16 s and 3 (1.95, 3.05, facing SE) 99 s.
+# Tag family: CAC_TAG_FAMILY=aruco (DICT_4X4_50, default) or apriltag (tag36h11),
+# the same for the world and marker_localizer (launch arg tag_family sets it).
+TAG_FAMILY = os.environ.get('CAC_TAG_FAMILY', 'aruco')
+if TAG_FAMILY not in ('aruco', 'apriltag'):
+    raise ValueError(f"CAC_TAG_FAMILY must be aruco or apriltag, not {TAG_FAMILY!r}")
 # Plate side and top height above grade. The source model in cac_arena.sdf is
 # 0.40 m square with its top 0.60 m up; 0.40 m breaks the 2027 25 x 25 cm limit.
 MARKER_SIDE = 0.25
@@ -213,7 +221,7 @@ def build_world(craters, boulders, seed, png_path=TERRAIN_PNG, png_uri=None):
     out += [boulder(i + 1, *b, rng) for i, b in enumerate(boulders)]
     for mid, x, y, yaw in MARKERS:
         wx, wy = A.to_world(x, y)
-        m = marker.replace('marker_0', f'marker_{mid}').replace('aruco_0.png', f'aruco_{mid}.png')
+        m = marker.replace('marker_0', f'marker_{mid}').replace('aruco_0.png', f'{TAG_FAMILY}_{mid}.png')
         m = re.sub(r'<pose>[-0-9.]+ [-0-9.]+ 0 0 0 [-0-9.]+</pose>',
                    f'<pose>{wx:.3f} {wy:.3f} 0 0 0 {yaw:.4f}</pose>', m, count=1)
         out.append(m)

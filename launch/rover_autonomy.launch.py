@@ -34,8 +34,12 @@ dead reckoning), swap_sides true (the real wiring), profile jetson.
 Before the first mission run (README "Real rover: autonomy"):
   * measure camera_height / camera_pitch_deg / lidar_height and pass them: the
     localizer rejects every fix if the camera height is 0.12 m off the URDF's;
-  * the tags must be the rulebook ones at gen_competition.MARKERS (DICT_4X4_50,
-    same printed size), or the anchor is wrong by however far they are off;
+  * TWO tags, IDs 0 and 1, at gen_competition.MARKERS: 0 on the start zone's west
+    wall (0.04, 4.00) facing east, 1 on its south edge (1.00, 3.05) facing north,
+    top 0.60 m up, 0.25 m plate (0.184 m black square). ArUco DICT_4X4_50 by
+    default; tag_family:=apriltag for tag36h11. Print them with
+    scripts/gen_markers.py [--family apriltag] --ids 0 1, or the anchor is wrong
+    by however far they are off;
   * wheels off the ground first: check forward is forward and a left turn is left
     (swap_sides / invert_left / invert_right), and that /estop stops them.
 """
@@ -71,7 +75,8 @@ def launch_setup(context):
         ExecuteProcess(cmd=[py, os.path.join(scripts, 'marker_localizer.py'), '--ros-args',
                             '-p', f'image_topic:={CAM}/color/image_raw',
                             '-p', f'camera_info_topic:={CAM}/color/camera_info',
-                            '-p', 'imu_topic:=/imu/data'],
+                            '-p', 'imu_topic:=/imu/data',
+                            '-p', f'tag_family:={a["tag_family"]}'],
                        name='marker_localizer', output='screen'),
         ExecuteProcess(cmd=[py, os.path.join(scripts, 'crater_detector.py')],
                        name='crater_detector', output='screen'),
@@ -117,6 +122,8 @@ def generate_launch_description():
         arg('mission_delay', default_value='30.0', description='s; RTAB-Map and Nav2 up first'),
         arg('pile', default_value='', description='X,Y: skip the pile search (face x, lane y, arena m)'),
         arg('cycles', default_value='1'),
+        arg('tag_family', default_value='aruco',
+            description='aruco (DICT_4X4_50) or apriltag (tag36h11); print tags 0 and 1, see README'),
         arg('time_limit', default_value='600'),
         OpaqueFunction(function=launch_setup),
     ])

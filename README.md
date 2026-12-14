@@ -550,9 +550,13 @@ Before the first run with the wheels on the ground:
 - **Mounts.** `camera_height`, `camera_pitch_deg` and `lidar_height` go into the URDF. The localizer
   rejects every tag fix whose solved camera height is more than 0.12 m off the URDF's, and
   the sim default is 0.80 m.
-- **Tags.** The start-zone tags must be the rulebook ones at `gen_competition.MARKERS`
-  (DICT_4X4_50, the same printed size). A tag placed 0.2 m off moves the whole arena frame
-  by about that much.
+- **Tags.** TWO start-zone tags, as at `gen_competition.MARKERS`: ID 0 on the west wall at
+  (0.04, 4.00) facing east, and ID 1 on the zone's south edge at (1.00, 3.05) facing north. Both
+  have their top 0.60 m up, on a 0.25 m plate with a 0.184 m black square. ArUco DICT_4X4_50
+  is the default; for AprilTag 36h11 pass `tag_family:=apriltag`, to the sim too. Print them
+  with `scripts/gen_markers.py [--family apriltag] --ids 0 1`. A tag placed 0.2 m off moves
+  the whole arena frame by about that much. Why these two: over 7 runs' ground-truth traces
+  they were in view 261 s and 209 s, and together 146 s; the other two rulebook spots got 16 s and 99 s.
 - **Wheels up.** Check that forward drives forward, that a left turn (`angular.z` > 0) turns
   left, and that `/estop` stops the wheels. Fix the direction with `swap_sides`, `invert_left`
   and `invert_right`.

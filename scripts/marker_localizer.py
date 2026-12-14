@@ -14,7 +14,7 @@ is told them (gen_competition.MARKERS: id, arena x, y, facing yaw) and nothing
 else about the arena. It never reads ground truth.
 
 Per camera frame:
-  1. detect DICT_4X4_50 tags;
+  1. detect the tags (tag_family: aruco = DICT_4X4_50, apriltag = tag36h11);
   2. ONE PnP over the corners of every known tag in view, in arena coordinates
      (tags on different walls are not coplanar, which pins down yaw); a lone tag
      is solved with IPPE_SQUARE;
@@ -139,6 +139,7 @@ class MarkerLocalizer(Node):
         # every one of them was a third of a core, and the filter needs only a few
         # fixes a second (min_initial 5 for the first, then a slow blend). 0 = all.
         p('max_rate', 5.0)
+        p('tag_family', G.TAG_FAMILY)     # aruco (DICT_4X4_50) or apriltag (tag36h11)
         g = lambda n: self.get_parameter(n).value     # noqa: E731
         self.arena, self.map, self.base = g('arena_frame'), g('map_frame'), g('base_frame')
 
@@ -146,7 +147,10 @@ class MarkerLocalizer(Node):
         centre_z = g('grade_z') + G.MARKER_TOP - G.MARKER_SIDE / 2
         self.black = black
         self.tags = {mid: tag_corners_arena(x, y, yaw, black, centre_z) for mid, x, y, yaw in G.MARKERS}
-        d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        fam = g('tag_family')
+        if fam not in GM.FAMILIES:
+            raise ValueError(f'tag_family must be one of {sorted(GM.FAMILIES)}, not {fam!r}')
+        d = cv2.aruco.getPredefinedDictionary(GM.FAMILIES[fam])
         if _NEW_API:
             self._det = cv2.aruco.ArucoDetector(d, cv2.aruco.DetectorParameters())
             self.detect = lambda img: self._det.detectMarkers(img)
@@ -386,6 +390,9 @@ def main():
         rclpy.spin(n)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except RuntimeError as e:          # Ctrl-C mid-spin: 'the given context is not valid'
+        if 'context' not in str(e):
+            raise
 
 
 if __name__ == '__main__':
