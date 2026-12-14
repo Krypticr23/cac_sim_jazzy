@@ -7,12 +7,17 @@
 #
 #   bash scripts/jetson_setup.sh            # packages, udev, build, power mode
 #   bash scripts/jetson_setup.sh --yolo     # ...and the YOLO venv (needs the NVIDIA torch wheel, below)
+#   POWER_MODE=MAXN_SUPER bash scripts/jetson_setup.sh   # another nvpmodel mode, by NAME (default 15W)
+#   bash scripts/jetson_setup.sh --max-perf # also jetson_clocks (clocks pinned at max: benchmarking only)
 #
 # Safe to re-run. Every step prints what it does; nothing here touches the
 # motor controller.
 set -euo pipefail
 
 DISTRO=${ROS_DISTRO:-humble}
+POWER_MODE=${POWER_MODE:-15W}     # POWER_MODE=MAXN_SUPER bash jetson_setup.sh for full speed
+MAX_PERF=0; YOLO=0
+for a in "$@"; do case $a in --max-perf) MAX_PERF=1;; --yolo) YOLO=1;; esac; done
 WS=${WS:-$HOME/cac_ws}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -22,7 +27,11 @@ sudo apt-get install -y \
   ros-$DISTRO-rtabmap-ros ros-$DISTRO-slam-toolbox ros-$DISTRO-robot-localization ros-$DISTRO-imu-filter-madgwick \
   ros-$DISTRO-rplidar-ros ros-$DISTRO-realsense2-camera ros-$DISTRO-xacro \
   ros-$DISTRO-robot-state-publisher ros-$DISTRO-teleop-twist-keyboard \
-  ros-$DISTRO-nav2-map-server ros-$DISTRO-cv-bridge python3-serial python3-colcon-common-extensions
+  ros-$DISTRO-nav2-map-server ros-$DISTRO-cv-bridge python3-serial python3-colcon-common-extensions \
+  ros-$DISTRO-navigation2 ros-$DISTRO-spatio-temporal-voxel-layer python3-numpy python3-pil
+# python3-opencv is NOT installed here: JetPack ships OpenCV 4.8 (cv2.aruco is in it,
+# marker_localizer.py handles both APIs) and the apt one would shadow it. Check with
+#   python3 -c "import cv2; print(cv2.__version__, hasattr(cv2, 'aruco'))"
 
 echo "== udev: fixed names /dev/rplidar (CP210x), /dev/rover_mcu (CH340/CH9102) and serial access for $USER"
 # The RPLidar's USB adapter is a Silicon Labs CP2102 (10c4:ea60).
@@ -44,12 +53,20 @@ mkdir -p "$WS/src"
 source /opt/ros/$DISTRO/setup.bash
 cd "$WS" && colcon build --symlink-install --packages-select cac_sim
 
-echo "== power: MAXN SUPER (or the highest mode the board lists) and locked clocks"
-# Mode numbers differ between JetPack releases: list them with  sudo nvpmodel -q --verbose
-sudo nvpmodel -m 0 || true
-sudo jetson_clocks || true
+echo "== power mode: $POWER_MODE (by name; numbers differ between JetPack releases)"
+# The clocks are left to DVFS: jetson_clocks pins every clock at its maximum for good, which
+# costs watts with nothing running and is only worth it for benchmarking (--max-perf).
+# List the modes with:  grep POWER_MODEL /etc/nvpmodel.conf
+if [ -f /etc/nvpmodel.conf ]; then
+  id=$(sed -n "s/.*POWER_MODEL ID=\([0-9]*\) NAME=$POWER_MODE[ >].*/\1/p" /etc/nvpmodel.conf | head -1)
+  if [ -n "$id" ]; then sudo nvpmodel -m "$id"; else
+    echo "   no mode named $POWER_MODE in /etc/nvpmodel.conf:"; grep POWER_MODEL /etc/nvpmodel.conf || true; fi
+else
+  echo "   /etc/nvpmodel.conf missing: not a Jetson? skipped"
+fi
+if [ "$MAX_PERF" = 1 ]; then sudo jetson_clocks || true; fi
 
-if [ "${1:-}" = "--yolo" ]; then
+if [ "$YOLO" = 1 ]; then
   echo "== YOLO venv at $WS/yolo_venv"
   # --system-site-packages: ROS (rclpy, cv_bridge) and JetPack's TensorRT come from
   # the system. numpy < 2: cv_bridge is built against numpy 1.x.

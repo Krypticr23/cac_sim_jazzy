@@ -18,6 +18,8 @@ PIPELINE, all in ONE component container (intra-process, one process to schedule
   depth image --point_cloud_xyz (decimate 4, 5 cm voxels)--> /nav/depth_cloud --+--> STVL clearing (frustum)
                                                                                   |
               --obstacles_detection (ground split by surface normals)--> /nav/obstacles --> STVL marking
+  depth + colour --point_cloud_xyzrgb (decimate 4, <= 2.6 m)--> /nav/rgb_cloud --> crater_detector.py,
+                                       (decimate 2) --> /nav/rgb_cloud_fine --> the mission's pile finder
   /yolo/obstacles (confirmed rocks, map frame) --> STVL marking + global obstacle layer
   /map (RTAB-Map grid: depth + tilted lidar) --> global costmap static layer
   Smac Hybrid-A* (Reeds-Shepp, r >= 0.6 m) -> Regulated Pure Pursuit (no rotate-to-heading)
@@ -131,6 +133,28 @@ def launch_setup(context):
                        remappings=[('depth/image', a['depth_topic']),
                                    ('depth/camera_info', a['depth_info_topic']),
                                    ('cloud', '/nav/depth_cloud')]),
+        # The one colour cloud the Python nodes use (crater_detector.py, the
+        # mission's pile finder): decimated here, in C++, from the same images
+        # RTAB-Map takes. They used to read Gazebo's full /rgbd/points (848 x 480,
+        # ~13 MB a message at 15 Hz), which cost each of them about a core just to
+        # deserialize, and the real RealSense cloud is switched off to save the Jetson.
+        ComposableNode(package='rtabmap_util', plugin='rtabmap_util::PointCloudXYZRGB', name='nav_rgb_cloud',
+                       parameters=[params],
+                       remappings=[('rgb/image', a['rgb_topic']),
+                                   ('depth/image', a['depth_topic']),
+                                   ('rgb/camera_info', a['depth_info_topic']),
+                                   ('cloud', '/nav/rgb_cloud')]),
+        # The pile finder's cloud: decimation 2 (~100k points), the density it was
+        # tuned on (every 5th point of Gazebo's full cloud, ~81k). At 4, a dug-out
+        # lane's thin remainder was 'no pile in view' (2026-12-11, schematic seed 1,
+        # cycle 2). The mission subscribes only while it looks, and the component
+        # publishes nothing while nobody subscribes.
+        ComposableNode(package='rtabmap_util', plugin='rtabmap_util::PointCloudXYZRGB', name='nav_rgb_cloud_fine',
+                       parameters=[params],
+                       remappings=[('rgb/image', a['rgb_topic']),
+                                   ('depth/image', a['depth_topic']),
+                                   ('rgb/camera_info', a['depth_info_topic']),
+                                   ('cloud', '/nav/rgb_cloud_fine')]),
         ComposableNode(package='rtabmap_util', plugin='rtabmap_util::ObstaclesDetection', name='nav_obstacles',
                        parameters=[params],
                        remappings=[('cloud', '/nav/depth_cloud'), ('obstacles', '/nav/obstacles'),
@@ -167,6 +191,7 @@ def generate_launch_description():
         arg('model', default_value='rover', description="'rover' or 'cac_bot': footprint and turning radius"),
         arg('depth_topic', default_value='/rgbd/depth_image'),
         arg('depth_info_topic', default_value='/rgbd/camera_info'),
+        arg('rgb_topic', default_value='/rgbd/image', description='colour image registered to depth_topic'),
         arg('cmd_vel_topic', default_value='/cmd_vel'),
         arg('odom_topic', default_value='/odometry/filtered',
             description='/odom_icp or /odom_visual with rtabmap odom_source:=icp|visual'),

@@ -28,7 +28,10 @@ import os
 import re
 
 import numpy as np
-from PIL import Image
+try:
+    from PIL import Image
+except ImportError:     # the real rover imports this file for the arena constants only
+    Image = None
 
 import arena_layout as A
 import gen_terrain
@@ -68,14 +71,16 @@ MARKER_SIDE = 0.25
 MARKER_TOP = 0.60
 
 
-def heightmap(craters, seed):
+TERRAIN_PNG = os.path.join(PKG, 'models', 'arena_terrain', 'materials', 'textures',
+                           'terrain_competition.png')
+
+
+def heightmap(craters, seed, path=TERRAIN_PNG):
     h, _ = gen_terrain.build_terrain(seed, craters_fixed=craters)
     peak = float(h.max())
     g = np.round(h / peak * 255.0).astype(np.uint8)
     if FLIP_ROWS:
         g = np.flipud(g)
-    path = os.path.join(PKG, 'models', 'arena_terrain', 'materials', 'textures',
-                        'terrain_competition.png')
     Image.fromarray(g, mode='L').save(path)
     return peak
 
@@ -126,6 +131,27 @@ def zones_model():
 """
 
 
+def single_sided(marker, plate_z):
+    """The tag on the plate's +X face only, like a print on a board.
+
+    A <box> visual with an albedo map shows the texture on all six faces, and on
+    the back face it reads un-mirrored, so the camera decoded the same ID from
+    behind and PnP put the rover on the wrong side of the tag: the pose rotated
+    180 deg about it (2026-12-10: marker 3, which faces out over the field, seen
+    from the start zone behind it re-anchored four of six variant runs 180 deg
+    about (1.95, 3.05)). The plate becomes plain white and a 2 mm tag face sits
+    just proud of its front; from behind, the white plate hides it."""
+    vis = re.search(r'        <visual name="plate_visual">.*?</visual>\n', marker, re.S).group(0)
+    tex = re.search(r'model://markers/materials/textures/aruco_\d+\.png', vis).group(0)
+    plain = re.sub(r'\s*<pbr>.*?</pbr>', '', vis, flags=re.S)
+    tag = (vis.replace('plate_visual', 'tag_visual')
+              .replace(f'<pose>0 0 {plate_z:.4f} 0 0 0</pose>', f'<pose>0.0110 0 {plate_z:.4f} 0 0 0</pose>')
+              .replace(f'<size>0.02 {MARKER_SIDE} {MARKER_SIDE}</size>',
+                       f'<size>0.002 {MARKER_SIDE} {MARKER_SIDE}</size>'))
+    assert tex in tag and 'tag_visual' in tag and '0.0110 0' in tag and '<size>0.002 ' in tag
+    return marker.replace(vis, plain + tag)
+
+
 def boulder(i, x, y, r, rng):
     wx, wy = A.to_world(x, y)
     # "random heights": sunk by a random fraction, so some stand proud and
@@ -150,18 +176,11 @@ def boulder(i, x, y, r, rng):
 """
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--seed', type=int, default=None,
-                    help='draw a random obstacle-zone layout; omit for the schematic')
-    args = ap.parse_args()
-
-    if args.seed is None:
-        craters, boulders = A.SCHEMATIC_CRATERS, A.SCHEMATIC_BOULDERS
-    else:
-        craters, boulders = A.random_layout(args.seed)
-    peak = heightmap(craters, args.seed or 0)
+def build_world(craters, boulders, seed, png_path=TERRAIN_PNG, png_uri=None):
+    """The world SDF (string) for a layout, writing its heightmap to png_path.
+    png_uri: what the SDF calls the heightmap; default the installed model://
+    texture, an absolute file path for a per-run variant (scripts/arena_variants.py)."""
+    peak = heightmap(craters, seed or 0, png_path)
 
     src = open(os.path.join(PKG, 'worlds', 'cac_arena.sdf')).read()
     header = src[:src.index('    <!-- =====================================================================\n         Terrain:')]
@@ -177,7 +196,8 @@ def main():
     header = header.replace('<physics name="1ms" type="ignored">\n      <max_step_size>0.001</max_step_size>',
                             '<physics name="2ms" type="ignored">\n      <max_step_size>0.002</max_step_size>')
     terrain = re.search(r'    <model name="arena_terrain">.*?\n    </model>\n', src, re.S).group(0)
-    terrain = terrain.replace('terrain.png', 'terrain_competition.png')
+    terrain = terrain.replace('model://arena_terrain/materials/textures/terrain.png',
+                              png_uri or 'model://arena_terrain/materials/textures/terrain_competition.png')
     terrain = re.sub(r'<size>9 5 [0-9.]+</size>', f'<size>9 5 {peak:.4f}</size>', terrain)
     # The 2027 arena has no central support column, so it is not copied.
     marker = re.search(r'    <model name="marker_0">.*?\n    </model>\n', src, re.S).group(0)
@@ -185,9 +205,10 @@ def main():
     assert marker.count('<size>0.02 0.4 0.4</size>') == 2 and marker.count('<pose>0 0 0.7500 0 0 0</pose>') == 2
     marker = marker.replace('<size>0.02 0.4 0.4</size>', f'<size>0.02 {MARKER_SIDE} {MARKER_SIDE}</size>')
     marker = marker.replace('<pose>0 0 0.7500 0 0 0</pose>', f'<pose>0 0 {plate_z:.4f} 0 0 0</pose>')
+    marker = single_sided(marker, plate_z)
 
     import random
-    rng = random.Random(args.seed or 0)
+    rng = random.Random(seed or 0)
     out = [header, terrain]
     out += [boulder(i + 1, *b, rng) for i, b in enumerate(boulders)]
     for mid, x, y, yaw in MARKERS:
@@ -198,8 +219,23 @@ def main():
         out.append(m)
     out.append(zones_model())
     out.append('  </world>\n</sdf>\n')
+    return ''.join(out), peak
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--seed', type=int, default=None,
+                    help='draw a random obstacle-zone layout; omit for the schematic')
+    args = ap.parse_args()
+
+    if args.seed is None:
+        craters, boulders = A.SCHEMATIC_CRATERS, A.SCHEMATIC_BOULDERS
+    else:
+        craters, boulders = A.random_layout(args.seed)
+    sdf, peak = build_world(craters, boulders, args.seed)
     path = os.path.join(PKG, 'worlds', 'competition.sdf')
-    open(path, 'w').write(''.join(out))
+    open(path, 'w').write(sdf)
 
     print(f'wrote {path}')
     print(f'heightmap peak {peak:.4f} m; layout: {"schematic" if args.seed is None else f"seed {args.seed}"}')

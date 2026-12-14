@@ -9,6 +9,12 @@ instantly and never slip, so this tests the link and the arithmetic, not tractio
     python3 scripts/fake_rover_base.py --link /tmp/fake_rover_base
     (normally started by launch/bridge_test.launch.py)
 
+--protocol drive plays the TEAM's ESP32 sketch instead (rover_bridge.py
+mcu_protocol:=drive): "HELLO,1" -> "HELLO_ACK,1,ESP32_ROVER,1", "DRIVE,seq,l,r"
+(raw pwm -255..255) -> "ACK,seq", "STOP,seq", "PING" -> "PONG"; "RC,<ch5>,<l>,<r>"
+every 50 ms (ch5 1000 = auto; --rc-manual sends 2000, the transmitter override);
+motors off after 300 ms with no command (HOST_TIMEOUT). No encoders, as the sketch.
+
 Motor events go to stdout. Stops by itself on SIGINT or SIGTERM.
 """
 
@@ -23,6 +29,54 @@ import tty
 
 WATCHDOG_S = 0.5     # rover_base.ino WATCHDOG_MS
 REPORT_S = 0.02      # rover_base.ino REPORT_MS
+DRIVE_TIMEOUT_S = 0.3    # team sketch HOST_TIMEOUT
+RC_PERIOD_S = 0.05       # team sketch: RC telemetry at 20 Hz
+
+
+def drive_board(args, master, running):
+    """The team ESP32 sketch's side of the link (see the docstring)."""
+    pwm = [0, 0]
+    buf = b''
+    last_cmd = last_rc = time.monotonic()
+    ch5 = 2000 if args.rc_manual else 1000
+    while running[0]:
+        if select.select([master], [], [], 0.005)[0]:
+            buf += os.read(master, 256)
+            *lines, buf = buf.replace(b'\r', b'\n').split(b'\n')
+            for line in (raw.decode(errors='ignore').strip() for raw in lines):
+                f = line.split(',')
+                if f[0] == 'HELLO':
+                    os.write(master, b'HELLO_ACK,1,ESP32_ROVER,1\r\n')
+                    print('HELLO: acked', flush=True)
+                elif f[0] == 'PING':
+                    os.write(master, b'PONG\r\n')
+                elif f[0] == 'STOP' and len(f) == 2:
+                    pwm = [0, 0]
+                    last_cmd = time.monotonic()
+                    os.write(master, f'ACK,{f[1]}\r\n'.encode())
+                    print('STOP: motors stopped', flush=True)
+                elif f[0] == 'DRIVE' and len(f) == 4:
+                    try:
+                        new = [max(-255, min(255, int(v))) for v in f[2:4]]
+                    except ValueError:
+                        os.write(master, f'ERR,{f[1]},BAD_ARGS\r\n'.encode())
+                        continue
+                    last_cmd = time.monotonic()
+                    os.write(master, f'ACK,{f[1]}\r\n'.encode())
+                    if ch5 > 1500:
+                        continue            # the transmitter has the motors
+                    if (pwm == [0, 0]) != (new == [0, 0]):
+                        print(f'DRIVE: {new[0]:+d} {new[1]:+d} pwm', flush=True)
+                    pwm = new
+                elif line:
+                    os.write(master, f'ERR,0,UNKNOWN,{f[0]}\r\n'.encode())
+        now = time.monotonic()
+        if now - last_cmd > DRIVE_TIMEOUT_S and pwm != [0, 0]:
+            pwm = [0, 0]
+            print('host timeout stop', flush=True)
+        if now - last_rc >= RC_PERIOD_S:
+            last_rc = now
+            os.write(master, f'RC,{ch5},{pwm[0]},{pwm[1]}\r\n'.encode())
 
 
 def main():
@@ -32,6 +86,9 @@ def main():
     ap.add_argument('--ticks-per-rev', type=float, default=1440.0, help='match rover_bridge ticks_per_rev')
     ap.add_argument('--max-speed', type=float, default=0.40, help='m/s, rover_base.ino MAX_SPEED_MPS')
     ap.add_argument('--no-encoders', action='store_true', help='no "E" lines, as HAVE_ENCODERS 0')
+    ap.add_argument('--protocol', choices=('cac', 'drive'), default='cac',
+                    help="cac: firmware/rover_base; drive: the team's ESP32 sketch")
+    ap.add_argument('--rc-manual', action='store_true', help='drive: report the RC override as on')
     args = ap.parse_args()
 
     # Holding the slave open too means the master keeps working when the bridge
@@ -56,7 +113,13 @@ def main():
     def clamp(v):
         return max(-args.max_speed, min(args.max_speed, v))
 
-    print(f'fake board on {args.link} -> {os.ttyname(slave)}', flush=True)
+    print(f'fake board ({args.protocol}) on {args.link} -> {os.ttyname(slave)}', flush=True)
+    if args.protocol == 'drive':
+        try:
+            drive_board(args, master, running)
+        finally:
+            os.remove(args.link)
+        return
     os.write(master, b'I rover_base ready\r\n')
     try:
         while running[0]:

@@ -185,9 +185,10 @@ def clamp(v, lo, hi):
 
 
 class Loader(Node):
-    def __init__(self):
+    def __init__(self, sim_time=True):
         super().__init__('loader_mission')
-        self.set_parameters([rclpy.parameter.Parameter('use_sim_time', value=True)])
+        # the sim runs on /clock; the real rover (autonomous_mission.py --real) on the wall clock
+        self.set_parameters([rclpy.parameter.Parameter('use_sim_time', value=sim_time)])
         self.pose = None
         self.joints = {}
         self.cmd = self.create_publisher(Twist, '/cmd_vel', 10)

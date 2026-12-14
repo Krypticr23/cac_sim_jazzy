@@ -83,7 +83,33 @@ local_costmap:
       # bucket folded over the front to +0.85, wheels and mast out to +-0.47
       footprint: "[[0.55, 0.47], [0.55, -0.47], [-0.88, -0.47], [-0.88, 0.47]]"
       footprint_padding: 0.03
-      plugins: ["stvl_layer", "inflation_layer"]
+      plugins: ["stvl_layer", "keepout_layer", "inflation_layer"]
+      keepout_layer:
+        # Craters (scripts/crater_detector.py: the depth camera, below the ground
+        # plane) and the arena keep-out band (scripts/arena_keepout.py: the arena's
+        # published 9 x 5 m size, NOT the walls, which are never sensed). Marking
+        # only: a lidar ray over a hole must never clear it.
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: true
+        observation_sources: crater keepout
+        crater:
+          topic: /crater/points
+          data_type: "PointCloud2"
+          marking: true
+          clearing: false
+          obstacle_max_range: 50.0
+          min_obstacle_height: -1.0
+          max_obstacle_height: 2.0
+          expected_update_rate: 0.0
+        keepout:
+          topic: /arena/keepout
+          data_type: "PointCloud2"
+          marking: true
+          clearing: false
+          obstacle_max_range: 50.0
+          min_obstacle_height: -1.0
+          max_obstacle_height: 2.0
+          expected_update_rate: 0.0
       stvl_layer:
         plugin: "spatio_temporal_voxel_layer/SpatioTemporalVoxelLayer"
         enabled: true
@@ -176,7 +202,33 @@ global_costmap:
       transform_tolerance: 0.3
       footprint: "[[0.55, 0.47], [0.55, -0.47], [-0.88, -0.47], [-0.88, 0.47]]"
       footprint_padding: 0.03
-      plugins: ["static_layer", "yolo_layer", "inflation_layer"]
+      plugins: ["static_layer", "yolo_layer", "keepout_layer", "inflation_layer"]
+      keepout_layer:
+        # Craters (scripts/crater_detector.py: the depth camera, below the ground
+        # plane) and the arena keep-out band (scripts/arena_keepout.py: the arena's
+        # published 9 x 5 m size, NOT the walls, which are never sensed). Marking
+        # only: a lidar ray over a hole must never clear it.
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: true
+        observation_sources: crater keepout
+        crater:
+          topic: /crater/points
+          data_type: "PointCloud2"
+          marking: true
+          clearing: false
+          obstacle_max_range: 50.0
+          min_obstacle_height: -1.0
+          max_obstacle_height: 2.0
+          expected_update_rate: 0.0
+        keepout:
+          topic: /arena/keepout
+          data_type: "PointCloud2"
+          marking: true
+          clearing: false
+          obstacle_max_range: 50.0
+          min_obstacle_height: -1.0
+          max_obstacle_height: 2.0
+          expected_update_rate: 0.0
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_topic: /map                # RTAB-Map's grid: depth + tilted lidar
@@ -289,6 +341,26 @@ nav_depth_cloud:
     voxel_size: 0.05
     min_depth: 0.3
     max_depth: 3.5
+    approx_sync: true
+    approx_sync_max_interval: 0.02
+
+nav_rgb_cloud:
+  ros__parameters:
+    decimation: 4                      # 848x480 -> 212x120: ~25k points, ~2.7 cm apart at 3 m
+    voxel_size: 0.0                    # keep the raw heights: the crater ground fit wants +-1.5 cm
+    min_depth: 0.3
+    max_depth: 2.6                     # craters are read to 2.4 m
+    filter_nans: true
+    approx_sync: true
+    approx_sync_max_interval: 0.02
+
+nav_rgb_cloud_fine:
+  ros__parameters:
+    decimation: 2                      # 848x480 -> 424x240: ~100k points (pile finder)
+    voxel_size: 0.0
+    min_depth: 0.3
+    max_depth: 3.5                     # the pile finder reads to 3.2 m
+    filter_nans: true
     approx_sync: true
     approx_sync_max_interval: 0.02
 

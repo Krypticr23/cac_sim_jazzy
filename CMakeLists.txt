@@ -40,4 +40,26 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME}
 )
 
+# Full autonomy (launch/autonomy.launch.py runs these from share/<pkg>/scripts, next
+# to its launch/ directory, so they work with and without --symlink-install). The
+# arena variants and the referee import arena_layout / gen_competition / gen_terrain
+# / loader_mission as siblings.
+install(PROGRAMS
+  scripts/marker_localizer.py
+  scripts/crater_detector.py
+  scripts/arena_keepout.py
+  scripts/autonomous_mission.py
+  scripts/evaluate_run.py
+  scripts/run_autonomy_suite.py
+  scripts/arena_variants.py
+  scripts/gen_competition.py
+  scripts/gen_terrain.py
+  scripts/arena_layout.py
+  scripts/loader_mission.py
+  scripts/spawn_cubes.py
+  scripts/gen_markers.py
+  scripts/competition_mission.py
+  DESTINATION share/${PROJECT_NAME}/scripts
+)
+
 ament_package()

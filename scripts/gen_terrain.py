@@ -34,7 +34,10 @@ import argparse
 import os
 
 import numpy as np
-from PIL import Image
+try:
+    from PIL import Image
+except ImportError:     # the real rover imports this file for the arena constants only
+    Image = None
 
 # ---- Arena geometry (metres) -------------------------------------------------
 ARENA_X = 9.0          # length

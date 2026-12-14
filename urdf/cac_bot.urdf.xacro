@@ -46,6 +46,15 @@
   <!-- lidar_yaw_deg: yaw of the RPLidar about its vertical axis. 0 in the sim;
        180 when the real unit is turned so its scan x axis points backwards. -->
   <xacro:arg name="lidar_yaw_deg" default="0"/>
+  <!-- Real-rover sensor mounts, measured on the robot (rover_real.launch.py passes
+       them through). Empty = the sim's mast: camera 0.80 m above the ground pitched
+       20 deg down, lidar 0.90 m. Heights are of the sensor's origin above the ground
+       under the wheels; camera_pitch_deg is down-positive. The marker localizer
+       rejects fixes whose solved camera height is off the URDF's by more than
+       0.12 m, so these must match the real mount. -->
+  <xacro:arg name="camera_height" default=""/>
+  <xacro:arg name="camera_pitch_deg" default=""/>
+  <xacro:arg name="lidar_height" default=""/>
   <!-- Which end of the hopper the gate is in. "front" (default) is the CAD as
        drawn (main_Export_V3) and the team's frame (confirmed 2026-10-26 from a
        SolidWorks screenshot: opening in the front face, floor running down to
@@ -503,7 +512,10 @@
   <xacro:property name="mast_y" value="-0.235"/>
   <xacro:property name="mast_z0" value="-0.06"/>              <!-- base_link z -->
   <xacro:property name="mast_top" value="${0.94 - base_h}"/>  <!-- base_link z; 0.94 m above ground -->
-  <xacro:property name="cam_pitch" value="0.35"/>
+  <xacro:property name="cam_pitch_arg" value="$(arg camera_pitch_deg)"/>
+  <xacro:property name="cam_pitch" value="${0.35 if cam_pitch_arg == '' else radians(float(cam_pitch_arg))}"/>
+  <xacro:property name="cam_h_arg" value="$(arg camera_height)"/>
+  <xacro:property name="cam_z" value="${mast_top - 0.14 if cam_h_arg == '' else float(cam_h_arg) - base_h}"/>
 
   <link name="mast_link">
     <inertial>
@@ -546,7 +558,7 @@
   <joint name="camera_joint" type="fixed">
     <parent link="mast_link"/>
     <child link="camera_link"/>
-    <origin xyz="0.03 0 ${mast_top - 0.14}" rpy="0 ${cam_pitch} 0"/>
+    <origin xyz="0.03 0 ${cam_z}" rpy="0 ${cam_pitch} 0"/>
   </joint>
 
   <link name="camera_optical_frame"/>
@@ -556,7 +568,8 @@
     <origin xyz="0 0 0" rpy="-1.5708 0 -1.5708"/>
   </joint>
 
-  <xacro:property name="lidar_z" value="${0.90 - base_h}"/>   <!-- base_link z -->
+  <xacro:property name="lidar_h_arg" value="$(arg lidar_height)"/>
+  <xacro:property name="lidar_z" value="${(0.90 if lidar_h_arg == '' else float(lidar_h_arg)) - base_h}"/>   <!-- base_link z -->
   <xacro:property name="lidar_tilt" value="${radians(float($(arg lidar_tilt_deg)))}"/>
   <xacro:property name="lidar_yaw" value="${radians(float($(arg lidar_yaw_deg)))}"/>
   <link name="lidar_link">
@@ -710,6 +723,10 @@
     <plugin filename="gz-sim-joint-state-publisher-system"
             name="gz::sim::systems::JointStatePublisher">
       <topic>joint_states</topic>
+      <!-- 50 Hz, not every 2 ms physics step (~500 Hz): every subscriber, the
+           Python mission included, paid for each message, and nothing here moves
+           fast enough to need more (lift ramps, TF for the arm). -->
+      <update_rate>50</update_rate>
     </plugin>
 
     <!-- Lift. Arm + bucket ~3 kg at ~0.25 m plus a few cubes: ~10-20 N m to

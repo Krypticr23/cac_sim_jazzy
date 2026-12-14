@@ -445,7 +445,8 @@ nodes, because camera frames this size mostly fail to arrive over default Fast D
 
 `launch/bridge_test.launch.py` runs `rover_bridge.py` against `scripts/fake_rover_base.py`, a
 simulated board that speaks the protocol of `firmware/rover_base/rover_base.ino` on a virtual
-serial port, watchdog included.
+serial port, watchdog included. `fake_rover_base.py --protocol drive` plays the team's ESP32
+sketch instead: HELLO / DRIVE / STOP, RC telemetry, and the 300 ms host timeout.
 
 ```bash
 ros2 launch cac_sim bridge_test.launch.py
@@ -518,6 +519,60 @@ board on a virtual serial port and stand-in camera, IMU and lidar topics:
 Without hardware, the lidar driver exits and the RealSense driver waits for a camera. Still to
 check on the real board: frame rates with the real camera, the TensorRT engine, and
 `tegrastats` under load.
+
+### Real rover: the autonomy stack (`rover_autonomy.launch.py`)
+
+The nodes the sim runs in `autonomy.launch.py` (marker localizer, crater detector, keep-out
+band, Nav2, the sensor-only mission) on the real cac_bot, through `rover_bridge.py` and the
+team's ESP32 sketch. **The ESP32 link carries the wheels only**, so the mission runs
+`--drive-only`: every phase as in the sim, but arm moves return at once, a "scoop" stops at
+the approach point without pushing into the pile, and the unload is a pause at the drop line.
+
+```bash
+# 0. measure the mounts first: sensor origin height above the ground (m), camera pitch (deg down)
+# 1. bring-up only; drive with teleop, watch the anchor and the craters
+ros2 launch cac_sim rover_autonomy.launch.py camera_height:=0.42 camera_pitch_deg:=0 lidar_height:=0.55
+ros2 run teleop_twist_keyboard teleop_twist_keyboard
+ros2 topic echo /localization/status       # "initialized": true once 5 tag fixes agree
+ros2 topic echo /crater/status
+# 2. the mission, wheels only (pile:=X,Y skips the pile search: face x, lane y, arena metres)
+ros2 launch cac_sim rover_autonomy.launch.py camera_height:=... mission:=true
+ros2 topic echo /mission/status
+# stop the wheels at any time; the bridge holds them until false
+ros2 topic pub --once /estop std_msgs/msg/Bool '{data: true}'
+```
+
+Defaults are from the 2026-11-29 bring-up: level lidar (`lidar_tilt_deg:=0`), ICP odometry
+(the team sketch has no encoders), `swap_sides:=true` (the real wiring), `pwm_limit:=80`,
+`profile:=jetson`, database `~/.ros/real_rover.db` (**RTAB-Map deletes it at every start**).
+
+Before the first run with the wheels on the ground:
+- **Mounts.** `camera_height`, `camera_pitch_deg` and `lidar_height` go into the URDF. The localizer
+  rejects every tag fix whose solved camera height is more than 0.12 m off the URDF's, and
+  the sim default is 0.80 m.
+- **Tags.** The start-zone tags must be the rulebook ones at `gen_competition.MARKERS`
+  (DICT_4X4_50, the same printed size). A tag placed 0.2 m off moves the whole arena frame
+  by about that much.
+- **Wheels up.** Check that forward drives forward, that a left turn (`angular.z` > 0) turns
+  left, and that `/estop` stops the wheels. Fix the direction with `swap_sides`, `invert_left`
+  and `invert_right`.
+- **Lidar direction.** If driving forward shows up as backward `/odom_icp`, set `lidar_yaw_deg:=180`.
+  This was suspected on 2026-12-01 and has not been checked yet.
+- **Speed.** `max_wheel_speed` is the wheel speed at pwm 255. It is computed (50 rpm x 0.160 m), not
+  measured. Odometry here is ICP, so it only affects how fast the rover goes for a given
+  `/cmd_vel`.
+
+**Bench-tested on Humble** (2026-12-13, the `cac-humble-nav` container, no hardware), against
+`fake_rover_base.py --protocol drive`. This fake board plays the team sketch: HELLO_ACK, DRIVE and
+STOP with ACKs, RC telemetry, and the 300 ms host timeout.
+- every node comes up: Nav2, RTAB-Map, ICP odometry, the localizer, the crater detector and the keep-out band;
+- TF has the measured camera mount (z 0.420 m, pitch 5 deg, from the launch arguments);
+- `/cmd_vel` turns into DRIVE pwm. `/estop` sends STOP and holds the wheels against commands. A left
+  turn with `swap_sides` sends (+15, -15) on the MCU's channels;
+- `/localization/status` is published. The mission starts its anchor search, turning in 30 deg
+  steps, and stops cleanly on Ctrl-C.
+
+Not tested: anything with a real sensor, and the mission past ANCHOR (no tags in view).
 
 ---
 

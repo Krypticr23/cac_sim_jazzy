@@ -1,7 +1,7 @@
 <!--
   Nav2's navigate_to_pose_w_replanning_and_recovery without Spin: this chassis
   cannot turn in place (it pivots 0.30 m ahead of its origin and slides). The
-  recoveries are clear the costmaps, wait, and back up 0.3 m.
+  recoveries are clear the costmaps and wait (no BackUp: see below).
   Replans at 1 Hz. Loads on Humble (BT.CPP 3) and Jazzy (BT.CPP 4).
 -->
 <root BTCPP_format="4" main_tree_to_execute="MainTree">
@@ -27,7 +27,11 @@
             <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
           </Sequence>
           <Wait wait_duration="3.0"/>
-          <BackUp backup_dist="0.30" backup_speed="0.10"/>
+          <!-- No BackUp (2026-12-13): it checks the LOCAL costmap, which was measured
+               empty (GetCostmap: no keep-out, no obstacles) while the global one had
+               them, and 2 reversals per failed goal walked the rover off the arena
+               edge in 0.3 m steps (crater_route seed 1). autonomous_mission.py backs
+               off itself, guarded by the arena edge and the global costmap. -->
         </RoundRobin>
       </ReactiveFallback>
     </RecoveryNode>

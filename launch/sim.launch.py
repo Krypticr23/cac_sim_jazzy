@@ -33,7 +33,7 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, SetEnvironmentVariable
 from launch.conditions import IfCondition, UnlessCondition
-from launch.substitutions import Command, LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import Command, LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
@@ -43,8 +43,11 @@ def generate_launch_description():
     # world:=competition selects worlds/competition.sdf, the rulebook replica
     # built by scripts/gen_competition.py. Both declare <world name="cac_arena">,
     # so every /world/cac_arena/... topic is the same whichever file is loaded.
-    world_path = PathJoinSubstitution(
-        [pkg_share, 'worlds', [LaunchConfiguration('world'), '.sdf']])
+    # world_file:=/abs/path.sdf overrides it: the arena variations
+    # (scripts/arena_variants.py, autonomy.launch.py) are written per run.
+    world_path = PythonExpression([
+        "'", LaunchConfiguration('world_file'), "' or '", pkg_share, "/worlds/",
+        LaunchConfiguration('world'), ".sdf'"])
     # model:=cac_bot selects urdf/cac_bot.urdf.xacro, the team's Fusion export;
     # the default is the stand-in, urdf/rover.urdf.xacro. Both keep the same
     # joint names and topics, so nothing below changes with the choice.
@@ -159,7 +162,6 @@ def generate_launch_description():
             '/joint_states@sensor_msgs/msg/JointState[gz.msgs.Model',
             '/imu@sensor_msgs/msg/Imu[gz.msgs.IMU',
             '/rgbd/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo',
-            '/rgbd/points@sensor_msgs/msg/PointCloud2[gz.msgs.PointCloudPacked',
             # 2D LiDAR (RPLidar class, tilted), frame lidar_link: the bare
             # gpu_lidar <topic> is the LaserScan, renamed /scan below.
             '/lidar@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan',
@@ -185,6 +187,20 @@ def generate_launch_description():
         parameters=[{'use_sim_time': True}],
     )
 
+    # Gazebo's own RGB-D cloud, full 848 x 480 (~13 MB a message at 15 Hz). Off by
+    # default: nothing in the stack reads it any more (the Python nodes take the
+    # decimated /nav/rgb_cloud from nav.launch.py), and converting it was a large
+    # part of the bridge's CPU. rgbd_points:=true for debugging in RViz.
+    points_bridge = Node(
+        package='ros_gz_bridge',
+        executable='parameter_bridge',
+        name='rgbd_points_bridge',
+        output='screen',
+        arguments=['/rgbd/points@sensor_msgs/msg/PointCloud2[gz.msgs.PointCloudPacked'],
+        parameters=[{'use_sim_time': True}],
+        condition=IfCondition(LaunchConfiguration('rgbd_points')),
+    )
+
     # Images go through the dedicated image bridge, which handles compression
     # and the depth encoding properly.
     image_bridge = Node(
@@ -196,8 +212,23 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        # Whole camera frames over shared memory (config/fastdds_large_images.xml).
+        # Without it the 848x480 colour (1.2 MB) and depth (1.6 MB) frames went over
+        # UDP fragments and most never arrived: measured 2026-12-11 in an autonomy
+        # run, a subscriber got ~1.3 colour and ~0.3 depth frames a second of the
+        # camera's 15, and almost never a colour/depth pair with the same stamp.
+        # RTAB-Map, STVL and every depth consumer ran on those leftovers. Set here so
+        # it reaches every process this launch (or one including it) starts; a
+        # terminal outside needs the same variable to see the frames.
+        SetEnvironmentVariable('FASTRTPS_DEFAULT_PROFILES_FILE',
+                               os.path.join(get_package_share_directory('cac_sim'), 'config',
+                                            'fastdds_large_images.xml')),
         DeclareLaunchArgument('gui', default_value='true'),
+        DeclareLaunchArgument('rgbd_points', default_value='false',
+                              description="bridge Gazebo's full-resolution /rgbd/points (debug only)"),
         DeclareLaunchArgument('world', default_value='cac_arena'),
+        DeclareLaunchArgument('world_file', default_value='',
+                              description='absolute .sdf path; overrides world:= when set'),
         # Middle of the arena's usable area. The arena is centred on the world
         # origin, and NOT the origin itself: the support column stands there, and
         # the whole obstacle field is in the west half. See the long note in
@@ -230,5 +261,6 @@ def generate_launch_description():
         spawn_route_markers,
         spawn_sand,
         bridge,
+        points_bridge,
         image_bridge,
     ])

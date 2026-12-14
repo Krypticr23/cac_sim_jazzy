@@ -1,0 +1,740 @@
+#!/usr/bin/env python3
+"""
+FULL AUTONOMY mission for cac_bot, 2027 rulebook: sensors only.
+
+    ros2 launch cac_sim autonomy.launch.py variant:=random seed:=3     # brings this up last
+
+What the rover knows before it starts (all of it public, fixed by the rulebook
+or measured at setup): the arena's size and zone lines (arena_layout.py), the
+berm target, and where its own start-zone markers stand (gen_competition.MARKERS).
+What it does NOT get: obstacle positions, the dig pile's position, its start
+pose, ground truth. Everything else comes from:
+
+    pose      TF arena -> base_footprint
+              = marker anchor (marker_localizer.py) o RTAB-Map o EKF (wheels + gyro)
+    travel    Nav2 NavigateToPose (Smac + RPP on RTAB-Map's grid, the depth
+              obstacles, crater_detector.py, arena_keepout.py)
+    the pile  depth camera: sand-coloured points above the ground plane in the
+              excavation zone (PileFinder below)
+    digging   Loader's straight-line moves on the TF pose (loader_mission.py)
+
+THE CYCLE (arena frame, x east, (0, 0) the SW corner)
+
+  0 anchor    wait for the marker anchor; if the start heading shows no marker,
+              turn in place in 30 deg steps, stopping to look (marker frames are
+              ignored while turning) until it fixes
+  1 out       Nav2 to a look-out pose west of the excavation zone (x 6.9),
+              trying y 2.5, 3.6, 1.4 in turn
+  2 find      look east (and +-35 deg) for the pile; its west face and its
+              centre y become the dig lane
+  3 dig       Nav2 to 1.15 m short of the face on the lane, re-measure the face,
+              then per scoop: run in with the bucket down until the back wall is
+              past the face or the push stalls, lift, back off, dump into the hopper
+  4 carry     Nav2 to the berm approach (x 2.35 on the unload strip, facing
+              west), align, straight in until the gate's drop line is on the berm
+  5 unload    gate open, agitate, creep back east, gate shut
+  6 repeat    for --cycles while the clock allows another; the second cycle
+              unloads on its own strip (--unload-strips) so it never drives
+              into the first load
+
+    /mission/status   std_msgs/String JSON (state, cycle, t, events), for the evaluator
+
+ON THE REAL ROVER (launch/rover_autonomy.launch.py, Jetson)
+
+    --real         wall clock instead of /clock
+    --drive-only   no arm or gate: the team ESP32 link (rover_bridge.py
+                   mcu_protocol:=drive) carries the wheels only. Every phase runs
+                   as above, but arm moves return at once, a "scoop" stops at the
+                   approach point (it never pushes the bucket into the pile), and
+                   the unload is a pause at the drop line. It tests what the
+                   Jetson has to get right first: the anchor, the Nav2 legs, the
+                   pile finder and the straight lane moves.
+    --pile X,Y     skip the pile search: the west face at arena x X, lane y Y
+                   (when no pile is built yet, or to test the legs alone)
+"""
+
+import argparse
+import json
+import math
+import os
+import struct
+import sys
+import threading
+import time
+
+import numpy as np
+import rclpy
+import rclpy.executors
+from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import NavigateToPose
+from nav2_msgs.srv import GetCostmap
+from rclpy.action import ActionClient
+from rclpy.duration import Duration
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import PointCloud2
+from std_msgs.msg import String
+from tf2_ros import Buffer, TransformException, TransformListener
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import arena_layout as A                # noqa: E402
+import competition_mission as CM        # noqa: E402  (unload constants, gate_reach)
+import loader_mission as L              # noqa: E402
+import crater_detector as CD     # noqa: E402  (cloud_frame)
+from loader_mission import clamp, wrap  # noqa: E402
+
+# the colour cloud nav.launch.py makes for the pile finder (decimation 2)
+CLOUD_TOPIC = '/nav/rgb_cloud_fine'
+
+# Nav2 error codes worth naming in the log
+NAV_ERRORS = {104: 'PATIENCE_EXCEEDED', 105: 'FAILED_TO_MAKE_PROGRESS', 106: 'NO_VALID_CONTROL',
+              205: 'START_OCCUPIED', 206: 'GOAL_OCCUPIED', 208: 'NO_VALID_PATH'}
+
+
+def tf_matrix(t):
+    q = t.rotation
+    x, y, z, w = q.x, q.y, q.z, q.w
+    M = np.eye(4)
+    M[:3, :3] = [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                 [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                 [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
+    M[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
+    return M
+
+
+def cloud_xyzrgb(msg, step):
+    """(N x 3 xyz, N x 3 rgb in 0..1 or None) from a PointCloud2, every step-th point."""
+    off = {f.name: f.offset for f in msg.fields}
+    n = msg.width * msg.height
+    raw = np.frombuffer(msg.data, dtype=np.uint8).reshape(n, msg.point_step)[::step]
+    xyz = np.empty((raw.shape[0], 3), dtype=np.float32)
+    for k, name in enumerate('xyz'):
+        xyz[:, k] = raw[:, off[name]:off[name] + 4].copy().view(np.float32).ravel()
+    rgb = None
+    key = 'rgb' if 'rgb' in off else ('rgba' if 'rgba' in off else None)
+    if key:
+        b = raw[:, off[key]:off[key] + 4].astype(np.float32) / 255.0   # little-endian B G R A
+        rgb = b[:, [2, 1, 0]]
+    ok = np.isfinite(xyz).all(axis=1)
+    return xyz[ok], (rgb[ok] if rgb is not None else None)
+
+
+class PileFinder:
+    """The dig pile from the depth camera, in the arena frame.
+
+    Ground plane fitted per frame (base frame, 0.6-2.6 m ahead, near z 0); the
+    pile is the points 0.04-0.35 m above it, inside the excavation zone, that
+    are SAND-COLOURED (red well above blue: the cubes are (0.80, 0.68, 0.45),
+    the boulders grey). Cells of 5 cm; the largest connected blob wins. Returns
+    its west face x (the 10th percentile of its x) and centre y."""
+
+    def __init__(self, node):
+        self.node = node
+        self.cells = {}        # (i, j) arena -> hits
+        self.height = {}       # (i, j) -> tallest point above the ground plane seen
+        self.low = {}          # (i, j) -> lowest point seen (any colour), clipped at 0
+        self.frames = 0
+
+    def reset(self):
+        self.cells, self.height, self.low, self.frames = {}, {}, {}, 0
+
+    def add(self, msg, T_ac):
+        """msg: the camera cloud; T_ac: arena <- camera, 4x4."""
+        xyz, rgb = cloud_xyzrgb(msg, 1)     # /nav/rgb_cloud_fine is already decimated (~100k)
+        if len(xyz) < 100:
+            return
+        pa = (T_ac[:3, :3] @ xyz.T).T + T_ac[:3, 3]
+        rng = np.linalg.norm(xyz, axis=1)
+        keep = (rng > 0.6) & (rng < 3.2)
+        pa = pa[keep]
+        rgb = rgb[keep] if rgb is not None else None
+        # the arena's z is the marker anchor's guess; fit the ground locally instead
+        g = pa[np.abs(pa[:, 2] - np.median(pa[:, 2])) < 0.15]
+        if len(g) < 100:
+            return
+        A_ = np.c_[g[:, 0], g[:, 1], np.ones(len(g))]
+        sol, *_ = np.linalg.lstsq(A_, g[:, 2], rcond=None)
+        for _ in range(2):
+            res = g[:, 2] - A_ @ sol
+            inl = np.abs(res) < 0.03
+            if inl.sum() < 80:
+                break
+            sol, *_ = np.linalg.lstsq(A_[inl], g[inl, 2], rcond=None)
+        h = pa[:, 2] - (sol[0] * pa[:, 0] + sol[1] * pa[:, 1] + sol[2])
+        m = self.EDGE
+        area = (pa[:, 0] > A.EXCAVATION_X0 - 0.2) & (pa[:, 0] < A.ARENA_X - m) \
+            & (pa[:, 1] > m) & (pa[:, 1] < A.ARENA_Y - m)
+        # the ground around every cell, whatever its colour (crater floors clipped to 0)
+        lo = {}
+        for c, hh in zip(map(tuple, np.floor(pa[area, :2] / 0.05).astype(int)), h[area]):
+            lo[c] = min(lo.get(c, 1.0), max(0.0, float(hh)))
+        for c, hh in lo.items():
+            self.low[c] = min(self.low.get(c, 1.0), hh)
+        sel = area & (h > 0.04) & (h < 0.35)
+        if rgb is not None:
+            sel &= (rgb[:, 0] - rgb[:, 2] > 0.18) & (rgb[:, 0] > 0.45)
+        pts, hs = pa[sel], h[sel]
+        frame = {}
+        for (i, j), hh in zip(map(tuple, np.floor(pts[:, :2] / 0.05).astype(int)), hs):
+            frame[(i, j)] = max(frame.get((i, j), 0.0), float(hh))
+        for c, hh in frame.items():
+            self.cells[c] = self.cells.get(c, 0) + 1
+            self.height[c] = max(self.height.get(c, 0.0), hh)
+        self.frames += 1
+
+    EDGE = 0.15     # ignore the outer band of the arena (heightmap rim, wall feet)
+    STEP = 0.12
+
+    def step(self, c):
+        i, j = c
+        lows = [self.low[n] for n in ((i + a, j + b) for a in range(-3, 4) for b in range(-3, 4))
+                if n in self.low and n not in self.cells]
+        return self.height.get(c, 0.0) - min(lows) if lows else 0.0
+
+    def result(self, min_hits=2):
+        good = {c for c, n in self.cells.items() if n >= min_hits}
+        best = []
+        seen = set()
+        for c in good:
+            if c in seen:
+                continue
+            comp, stack = [], [c]
+            seen.add(c)
+            while stack:
+                i, j = stack.pop()
+                comp.append((i, j))
+                for di in (-1, 0, 1):
+                    for dj in (-1, 0, 1):
+                        n = (i + di, j + dj)
+                        if n in good and n not in seen:
+                            seen.add(n)
+                            stack.append(n)
+            # the pile is a 0.2 m block with a vertical face: a cell 0.12 m above
+            # ground seen within 0.15 m of it. Smooth swells and the pad edge are
+            # sand-coloured too but never that steep; a fitted plane tilted by a
+            # swell lifts whole areas, not a step (2026-12-10: a blob at the
+            # arena's south edge won over the real pile on height alone)
+            tall = sum(1 for c in comp if self.step(c) > self.STEP)
+            if tall >= 4 and len(comp) > len(best):
+                best = comp
+        if len(best) < 6:
+            return None
+        xs = np.array([(i + 0.5) * 0.05 for i, _ in best])
+        ys = np.array([(j + 0.5) * 0.05 for _, j in best])
+        return {'face_x': float(np.percentile(xs, 10)), 'y': float(np.median(ys)),
+                'y_span': [float(ys.min()), float(ys.max())], 'cells': len(best), 'comp': best}
+
+
+class AutoLoader(L.Loader):
+    """The Loader, seeing itself through TF (arena frame) and travelling with Nav2."""
+
+    def __init__(self, sim_time=True, drive_only=False):
+        super().__init__(sim_time)
+        self.drive_only = drive_only
+        if drive_only:
+            # nothing on the link takes arm or gate setpoints: drop Loader's 20 Hz re-send
+            for t in list(self.timers):
+                if abs(t.timer_period_ns - 50_000_000) < 1000:
+                    self.destroy_timer(t)
+        # Loader subscribes to ground truth for the bench harness; autonomy must not.
+        for s in list(self.subscriptions):
+            if s.topic_name == '/ground_truth/pose':
+                self.destroy_subscription(s)
+        self.tf = Buffer(cache_time=Duration(seconds=30))
+        self.tfl = TransformListener(self.tf, self, spin_thread=False)
+        self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose')
+        self.costmap_cli = self.create_client(GetCostmap, '/global_costmap/get_costmap')
+        self.status_pub = self.create_publisher(String, '/mission/status', 10)
+        self.loc_status = {}
+        self.create_subscription(String, '/localization/status', self.on_loc, 10)
+        # The camera cloud is subscribed only while looking (look_for_pile): the rest
+        # of the time nothing reads it, and taking it costs a deserialization per frame.
+        self.cloud = None
+        self.cloud_sub = None
+        self.state, self.cycle, self.events = 'INIT', 0, []
+        self.cycles_done = 0
+        self.t0 = None
+        self.create_timer(0.02, self.update_pose)
+        self.create_timer(1.0, self.publish_status)
+
+    def on_gt(self, msg):           # never: see __init__
+        pass
+
+    # rear corners of the body from base_footprint (evaluate_run.BODY), and how far
+    # inside the arena edge they must stay when reversing (the real arena has walls)
+    REAR, HALF_W, EDGE_MARGIN = -0.25, 0.27, 0.35
+
+    def rear_clear(self, p):
+        """Are both rear corners at least EDGE_MARGIN inside the arena at pose p?"""
+        x, y, th = p
+        c, s = math.cos(th), math.sin(th)
+        m = self.EDGE_MARGIN
+        for fy in (-self.HALF_W, self.HALF_W):
+            cx, cy = x + c * self.REAR - s * fy, y + s * self.REAR + c * fy
+            if not (m <= cx <= A.ARENA_X - m and m <= cy <= A.ARENA_Y - m):
+                return False
+        return True
+
+    def free_behind(self, max_d=2.0):
+        """Metres the rover can reverse before its rear comes within 0.1 m of a LETHAL cell of
+        Nav2's global costmap (what has been mapped: boulders, craters, the keep-out band),
+        or max_d. None if the costmap or TF is not available."""
+        if not self.costmap_cli.service_is_ready():
+            return None
+        fut = self.costmap_cli.call_async(GetCostmap.Request())
+        t0 = time.monotonic()
+        while not fut.done() and time.monotonic() - t0 < 1.5:
+            time.sleep(0.02)
+        if not fut.done() or fut.result() is None:
+            return None
+        m = fut.result().map
+        md = m.metadata
+        try:
+            T = tf_matrix(self.tf.lookup_transform(m.header.frame_id or 'map', 'arena', Time()).transform)
+        except TransformException:
+            return None
+        grid = np.frombuffer(bytes(m.data), dtype=np.uint8).reshape(md.size_y, md.size_x)
+        x, y, th = self.pose
+        c, s_ = math.cos(th), math.sin(th)
+        for d in np.arange(0.0, max_d + 1e-6, 0.05):
+            bx = self.REAR - 0.05 - d               # body x of the probe line, behind the rear
+            for fy in np.linspace(-self.HALF_W, self.HALF_W, 7):
+                ax, ay = x + c * bx - s_ * fy, y + s_ * bx + c * fy
+                q = T @ np.array([ax, ay, 0.0, 1.0])
+                i = int((q[0] - md.origin.position.x) / md.resolution)
+                j = int((q[1] - md.origin.position.y) / md.resolution)
+                if 0 <= i < md.size_x and 0 <= j < md.size_y and grid[j, i] == 254:
+                    return max(0.0, d - 0.10)
+        return max_d
+
+    def straight(self, v, lane_y, until, timeout=30, stall=None, heading=0.0):
+        """Loader.straight, but a REVERSE move also ends when the rear would come within
+        EDGE_MARGIN of the arena edge, or within 0.1 m of a mapped obstacle behind it
+        (free_behind; 2026-12-13, slalom seed 1: the back-out after unloading touched
+        two boulders of the column behind the berm strip). Reversing is blind (the camera faces forward):
+        2026-12-13, slalom seed 1, the retry back-off after failed Nav2 goals reversed
+        the rover over the west edge, where it stuck with its wheels spinning and the
+        wheel odometry walked the pose estimate 6 m away."""
+        if v < 0:
+            if not self.rear_clear(self.pose):
+                self.event('safety', f'no reverse at ({self.pose[0]:.2f}, {self.pose[1]:.2f}): '
+                                     f'rear within {self.EDGE_MARGIN} m of the arena edge')
+                return 'edge'
+            free = self.free_behind()
+            if free is not None and free < 0.03:
+                self.event('safety', f'no reverse at ({self.pose[0]:.2f}, {self.pose[1]:.2f}): '
+                                     f'obstacle right behind')
+                return 'obstacle'
+            x0, y0 = self.pose[0], self.pose[1]
+            done = until
+            until = lambda p: (done(p) or not self.rear_clear(p)    # noqa: E731
+                               or (free is not None and math.hypot(p[0] - x0, p[1] - y0) >= free))
+        return super().straight(v, lane_y, until, timeout=timeout, stall=stall, heading=heading)
+
+    def arm_to(self, q, secs):
+        if self.drive_only:         # no arm on the link: nothing to wait for
+            self.q = q
+            return
+        super().arm_to(q, secs)
+
+    def dump(self):
+        if self.drive_only:
+            self.event('dig', 'drive-only: no dump')
+            return
+        super().dump()
+
+    def on_loc(self, m):
+        self.loc_status = json.loads(m.data)
+
+    def on_cloud(self, m):
+        self.cloud = m
+
+    def update_pose(self):
+        try:
+            t = self.tf.lookup_transform('arena', 'base_footprint', Time()).transform
+        except TransformException:
+            return
+        self.pose = (t.translation.x, t.translation.y, L.yaw_of(t.rotation))
+
+    def event(self, kind, text):
+        t = round(self.now() - self.t0, 1) if self.t0 else 0.0
+        self.events.append([kind, t, text])
+        self.get_logger().info(f'[{kind}] {text}')
+
+    def set_state(self, s):
+        self.state = s
+        self.event('state', s)
+
+    def publish_status(self):
+        self.status_pub.publish(String(data=json.dumps({
+            'state': self.state, 'cycle': self.cycle, 'cycles_done': self.cycles_done,
+            't': round(self.now() - self.t0, 1) if self.t0 else 0.0,
+            'pose': [round(v, 3) for v in self.pose] if self.pose else None,
+            'events': self.events[-40:]})))
+
+    # ------------------------------------------------------------------ nav
+    def nav_to(self, x, y, yaw, timeout=150.0, tries=3):
+        """Nav2 to the base_footprint pose (x, y, yaw) in the arena. The goal is
+        sent in map (Nav2's global frame) as the pivot_link pose, which is what
+        Nav2 steers. Returns True on success."""
+        if not self.nav.wait_for_server(timeout_sec=30.0):
+            self.event('error', 'navigate_to_pose server not up')
+            return False
+        for k in range(tries):
+            try:
+                M = tf_matrix(self.tf.lookup_transform('map', 'arena', Time()).transform)
+            except TransformException as e:
+                self.event('error', f'no arena -> map: {e}')
+                return False
+            px, py = x + L.PIVOT_X * math.cos(yaw), y + L.PIVOT_X * math.sin(yaw)
+            q = M @ np.array([px, py, 0.0, 1.0])
+            myaw = yaw + math.atan2(M[1, 0], M[0, 0])
+            g = NavigateToPose.Goal()
+            g.pose = PoseStamped()
+            g.pose.header.frame_id = 'map'
+            g.pose.header.stamp = self.get_clock().now().to_msg()
+            g.pose.pose.position.x, g.pose.pose.position.y = float(q[0]), float(q[1])
+            g.pose.pose.orientation.z, g.pose.pose.orientation.w = math.sin(myaw / 2), math.cos(myaw / 2)
+            fut = self.nav.send_goal_async(g)
+            while not fut.done():
+                time.sleep(0.05)
+            gh = fut.result()
+            if not gh.accepted:
+                self.event('nav', f'goal ({x:.2f}, {y:.2f}) rejected')
+                continue
+            rf = gh.get_result_async()
+            t0 = self.now()
+            t_near = None
+            arrived = False
+            while not rf.done():
+                if self.now() - t0 > timeout:
+                    gh.cancel_goal_async()
+                    self.event('nav', f'goal ({x:.2f}, {y:.2f}) timed out')
+                    break
+                # Close enough: on the spot but not at the heading, which this
+                # controller (no turning in place) can take minutes to settle;
+                # every caller aligns the heading itself next. 2026-12-13,
+                # schematic seed 1: 175 s dithering 0.2 m from the berm approach.
+                if math.hypot(self.pose[0] - x, self.pose[1] - y) < 0.25:
+                    t_near = t_near or self.now()
+                    if self.now() - t_near > 6.0:
+                        gh.cancel_goal_async()
+                        arrived = True
+                        break
+                else:
+                    t_near = None
+                time.sleep(0.1)
+            if arrived:
+                self.stop(0.3)
+                ex, ey, eth = self.pose
+                self.event('nav', f'at ({x:.2f}, {y:.2f}) in {self.now() - t0:.0f} s, off by '
+                                  f'{math.hypot(ex - x, ey - y):.2f} m / {math.degrees(wrap(eth - yaw)):+.0f} deg '
+                                  f'(heading left to align)')
+                return True
+            res = rf.result() if rf.done() else None
+            if res is not None and res.status == 4:     # SUCCEEDED
+                ex, ey, eth = self.pose
+                self.event('nav', f'reached ({x:.2f}, {y:.2f}) in {self.now() - t0:.0f} s, '
+                                  f'off by {math.hypot(ex - x, ey - y):.2f} m / '
+                                  f'{math.degrees(wrap(eth - yaw)):+.0f} deg')
+                return True
+            code = getattr(res.result, 'error_code', 0) if res is not None else -1
+            self.event('nav', f'attempt {k + 1} to ({x:.2f}, {y:.2f}) failed: '
+                              f'{NAV_ERRORS.get(code, code)}')
+            if k == 0:
+                # Face the goal first: Smac (Reeds-Shepp, r 0.6 m) cannot turn the rover
+                # round in a pocket, and the rover can, in place. 2026-12-13, slalom seed 1:
+                # the anchor search had left it facing the west edge between the start
+                # markers and the north band, and every goal came back NO_VALID_PATH.
+                self.face(x, y)
+                continue
+            # back off whatever it is pressed against (never over an edge), then retry
+            self.straight(-0.12, self.pose[1], lambda p, s=self.pose: math.hypot(p[0] - s[0], p[1] - s[1]) > 0.25,
+                          timeout=6, heading=self.pose[2])
+        return False
+
+    def face(self, x, y):
+        """Turn in place towards arena point (x, y), if more than 30 deg off and the point
+        is more than 1.5 m away (close by, Nav2's own arcs do better than a pivot)."""
+        bearing = math.atan2(y - self.pose[1], x - self.pose[0])
+        far = math.hypot(x - self.pose[0], y - self.pose[1]) > 1.5
+        if far and abs(wrap(bearing - self.pose[2])) > math.radians(30):
+            self.event('nav', f'turning in place to face ({x:.2f}, {y:.2f})')
+            self.align(bearing, tol=0.15, timeout=25)
+
+    # ------------------------------------------------------------------ sensing
+    def T_arena(self, frame, stamp=None):
+        st = Time() if stamp is None else Time.from_msg(stamp)
+        return tf_matrix(self.tf.lookup_transform('arena', frame, st, timeout=Duration(seconds=0.2)).transform)
+
+    def look_for_pile(self, finder, secs=2.0):
+        """Feed the finder camera frames for secs while standing still."""
+        self.cloud = None
+        self.cloud_sub = self.create_subscription(PointCloud2, CLOUD_TOPIC, self.on_cloud,
+                                                  qos_profile_sensor_data)
+        try:
+            self._look(finder, secs)
+        finally:
+            self.destroy_subscription(self.cloud_sub)
+            self.cloud_sub, self.cloud = None, None
+
+    def _look(self, finder, secs):
+        # the first frame can take a moment once subscribed: count the time from it
+        t_wait = self.now()
+        while self.cloud is None and self.now() - t_wait < 2.0:
+            time.sleep(0.02)
+        if self.cloud is None:
+            self.get_logger().warn(f'no {CLOUD_TOPIC} frame within 2 s of subscribing')
+        end = self.now() + secs
+        last = None
+        while self.now() < end:
+            m = self.cloud
+            if m is not None and m is not last:
+                last = m
+                try:
+                    finder.add(m, self.T_arena(CD.cloud_frame(m), m.header.stamp))
+                except TransformException:
+                    pass
+            time.sleep(0.05)
+
+
+# ---------------------------------------------------------------- phases
+def anchor(node, log, timeout=90.0):
+    """Wait for the marker anchor, turning in place to find the markers."""
+    t0 = node.now()
+    turned = 0.0
+    while node.now() - t0 < timeout:
+        if node.loc_status.get('initialized') and node.pose is not None:
+            x, y, th = node.pose
+            node.event('anchor', f'fixed after {node.now() - t0:.0f} s: arena ({x:.2f}, {y:.2f}) '
+                                 f'{math.degrees(th):.0f} deg [{A.zone_of(x, y)}]')
+            return True
+        if node.now() - t0 > 6.0 + 5.0 * turned:
+            # 30 deg, slowly, then stand still so the localizer takes frames
+            end = node.now() + math.radians(30) / 0.2
+            while node.now() < end:
+                node.drive(0, 0.2 / 0.6)     # cac_bot turns at ~60% of command
+                time.sleep(0.02)
+            node.stop(1.0)
+            turned += 1
+    node.event('error', 'no marker anchor')
+    return False
+
+
+def find_pile(node, log, ys=(2.5, 3.6, 1.4)):
+    """Look-out poses west of the excavation zone; returns the pile dict or None."""
+    finder = PileFinder(node)
+    for y in ys:
+        node.face(6.9, y)           # out of whatever pocket the anchor search turned into
+        if not node.nav_to(6.9, y, 0.0):
+            continue
+        for yaw in (0.0, 0.6, -0.6):
+            node.align(yaw, timeout=12)
+            node.stop(0.8)
+            node.look_for_pile(finder, 2.0)
+        r = finder.result()
+        if r:
+            node.event('pile', f'found: face x {r["face_x"]:.2f}, lane y {r["y"]:.2f} '
+                               f'(y {r["y_span"][0]:.2f}..{r["y_span"][1]:.2f}, {r["cells"]} cells)')
+            return r
+        node.event('pile', f'not seen from (6.9, {y})')
+    return None
+
+
+def measure_face(node, lane_y, secs=2.0):
+    """Re-measure the west face on the lane, from where the rover stands facing it:
+    (face x, None) or (None, why). Only the pile's cells ON the lane count -- the
+    part the bucket meets. It used to compare the median y of the whole pile with
+    the lane and give up past 0.3 m: from 1.15 m only part of the pile is in view,
+    and after a cycle the dug lane has moved the pile's middle (2026-12-11, crowded
+    and schematic seed 1: 'no face on the lane' with the face right ahead)."""
+    f = PileFinder(node)
+    node.look_for_pile(f, secs)
+    r = f.result(min_hits=2)
+    if r is None:
+        return None, f'no pile in view ({f.frames} frames, {len(f.cells)} sand cells)'
+    xs = [(i + 0.5) * 0.05 for i, j in r['comp'] if abs((j + 0.5) * 0.05 - lane_y) < 0.12]
+    if len(xs) < 2:
+        lo, hi = r['y_span']
+        return None, f'pile seen at y {r["y"]:.2f} ({lo:.2f}..{hi:.2f}), none on lane {lane_y:.2f}'
+    return float(np.percentile(xs, 10)), None
+
+
+def dig(node, pile, scoops, q_dig, reach, push, log):
+    lane = pile['y']
+    x_look = pile['face_x'] - 1.15
+    if not node.nav_to(x_look, lane, 0.0):
+        return 0
+    node.align(0.0, timeout=10)
+    done = 0
+    for k in range(scoops):
+        node.arm_to(L.TRAVEL_Q, 1.5)
+        face, why = measure_face(node, lane)
+        if face is None:
+            # a wider view from 0.4 m further back before giving up
+            x_back = node.pose[0] - 0.4
+            node.straight(-0.15, lane, lambda p: p[0] <= x_back, timeout=10)
+            face, why2 = measure_face(node, lane, secs=3.0)
+            if face is None and node.drive_only and not pile['comp']:
+                face = pile['face_x']      # --pile given and nothing built there: test the legs
+                node.event('dig', f'no face seen ({why2}); drive-only: using the given face x {face:.2f}')
+            if face is None:
+                node.event('dig', f'scoop {k + 1}: no face on the lane ({why}; backed off: {why2})')
+                break
+        if face > A.ARENA_X - 0.25:
+            break
+        x_app = face - 0.15 - reach - L.bucket_length()
+        node.arm_to(L.CARRY_Q, 2.0)
+        if node.pose[0] > x_app:
+            node.straight(-0.15, lane, lambda p: p[0] <= x_app, timeout=20)
+        node.straight(0.18, lane, lambda p: p[0] >= x_app, timeout=30)
+        if node.drive_only:
+            node.event('dig', f'drive-only: at the approach point x {node.pose[0]:.2f} '
+                              f'(face x {face:.2f}), no push')
+            node.sleep(2.0)
+            node.straight(-0.15, lane, lambda p: p[0] <= face - 1.15, timeout=15)
+            return 1
+        node.arm_to(q_dig, 2.0)
+        why = node.straight(0.15, lane, lambda p: p[0] + reach >= face + push, timeout=25, stall=(1.5, 0.02))
+        node.arm_to(L.CARRY_Q, 2.0)
+        node.straight(-0.15, lane, lambda p: p[0] <= x_app - 0.25, timeout=15)
+        node.dump()
+        done += 1
+        node.event('dig', f'scoop {k + 1} at face x {face:.2f}: push {why}')
+        # back to the look-out spot for the next face measurement
+        node.arm_to(L.TRAVEL_Q, 2.0)
+        node.straight(-0.15, lane, lambda p: p[0] <= face - 1.15, timeout=15)
+    return done
+
+
+def carry_and_unload(node, strip_y, log):
+    node.arm_to(L.TRAVEL_Q, 2.0)
+    # back off the pile before Nav2 turns round
+    x0 = node.pose[0]
+    node.straight(-0.15, node.pose[1], lambda p: p[0] <= x0 - 0.3, timeout=8)
+    if not node.nav_to(2.35, strip_y, math.pi, timeout=240):
+        return False
+    node.align(math.pi, timeout=15)
+    x_stop = A.BERM_CENTRE[0] + CM.gate_reach() + CM.GATE_DROP
+    node.straight(0.15, strip_y, lambda p: p[0] <= x_stop, timeout=40, heading=math.pi)
+    node.event('unload', f'at ({node.pose[0]:.2f}, {node.pose[1]:.2f}), drop line x '
+                         f'{node.pose[0] - CM.gate_reach() - CM.GATE_DROP:.2f}')
+    if node.drive_only:
+        node.event('unload', 'drive-only: pause at the drop line')
+        node.sleep(3.0)
+        xb = node.pose[0] + 0.35
+        node.straight(-0.15, strip_y, lambda p: p[0] >= xb, timeout=10, heading=math.pi)
+        return True
+    node.gate = L.GATE_OPEN
+    node.sleep(2.0)
+    x_open = node.pose[0]
+    for k in range(6):
+        node.agitate(reps=CM.AGITATE_REPS, toward=1)
+        if k % 2 == 1 and node.pose[0] - x_open < CM.FRONT_SPREAD - CM.UNLOAD_STEP:
+            xh = node.pose[0] + CM.UNLOAD_STEP
+            node.straight(-0.08, strip_y, lambda p: p[0] >= xh, timeout=5, heading=math.pi)
+        node.sleep(0.8)
+    node.gate = 0.0
+    node.sleep(1.5)
+    # clear of the load before turning
+    xb = node.pose[0] + 0.35
+    node.straight(-0.15, strip_y, lambda p: p[0] >= xb, timeout=10, heading=math.pi)
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--cycles', type=int, default=2)
+    ap.add_argument('--scoops', type=int, default=2, help='scoops per cycle')
+    ap.add_argument('--time-limit', type=float, default=600.0, help='run time, s (prelims 10 min)')
+    ap.add_argument('--cycle-estimate', type=float, default=220.0,
+                    help='s; another cycle starts only if this much time is left')
+    ap.add_argument('--unload-strips', default='0,0.30')
+    ap.add_argument('--push', type=float, default=0.03)
+    ap.add_argument('--real', action='store_true', help='wall clock (the real rover), not /clock')
+    ap.add_argument('--drive-only', action='store_true', help='no arm or gate (see the docstring)')
+    ap.add_argument('--pile', default='', metavar='X,Y', help='skip the pile search: face x, lane y (arena)')
+    args = ap.parse_args()
+    L.use_model('cac_bot', 'front')
+    q_dig, reach = L.dig_geometry(L.FLOOR_DEPTH)
+    offs = [float(v) for v in args.unload_strips.split(',')]
+
+    rclpy.init()
+    node = AutoLoader(sim_time=not args.real, drive_only=args.drive_only)
+    # Single-threaded: every callback here is short (TF, the cloud, timers, action
+    # futures the main thread polls), and rclpy's MultiThreadedExecutor costs far
+    # more just to dispatch: measured 2026-12-11 against a running sim (~500 Hz
+    # /clock + TF), the same node took 108% of a core with it and 19% without.
+    ex = rclpy.executors.SingleThreadedExecutor()
+    ex.add_node(node)
+
+    def spin():
+        try:
+            ex.spin()
+        except (rclpy.executors.ExternalShutdownException, KeyboardInterrupt):
+            pass                    # shutdown: main() reports it
+    threading.Thread(target=spin, daemon=True).start()
+    log = node.get_logger().info
+    while node.now() == 0:
+        time.sleep(0.1)
+    node.t0 = node.now()
+    node.set_state('ANCHOR')
+    ok = anchor(node, log)
+    if ok:
+        node.arm_to(L.TRAVEL_Q, 2.0)
+        node.set_state('FIND_PILE')
+        if args.pile:
+            fx, fy = (float(v) for v in args.pile.split(','))
+            pile = {'face_x': fx, 'y': fy, 'y_span': [fy, fy], 'cells': 0, 'comp': []}
+            node.event('pile', f'given: face x {fx:.2f}, lane y {fy:.2f}')
+        else:
+            pile = find_pile(node, log)
+        ok = pile is not None
+    k = 0
+    while ok and k < args.cycles:
+        left = args.time_limit - (node.now() - node.t0)
+        if k > 0 and left < args.cycle_estimate:
+            node.event('cycle', f'{left:.0f} s left < {args.cycle_estimate:.0f}: no cycle {k + 1}')
+            break
+        node.cycle = k + 1
+        node.set_state('DIG')
+        n = dig(node, pile, args.scoops, q_dig, reach, args.push, log)
+        if n == 0 and args.time_limit - (node.now() - node.t0) > args.cycle_estimate:
+            # the lane is dug out or the pile was misjudged: look again (from the
+            # look-out nearest the old lane first) and try once more
+            node.arm_to(L.TRAVEL_Q, 2.0)
+            near = sorted((2.5, 3.6, 1.4), key=lambda y: abs(y - pile['y']))
+            again = find_pile(node, log, ys=near)
+            if again is not None:
+                pile = again
+                n = dig(node, pile, args.scoops, q_dig, reach, args.push, log)
+        if n == 0:
+            node.event('cycle', f'cycle {k + 1}: nothing dug')
+            break
+        node.set_state('CARRY')
+        strip = A.BERM_CENTRE[1] + offs[min(k, len(offs) - 1)]
+        if not carry_and_unload(node, strip, log):
+            node.event('cycle', f'cycle {k + 1}: carry failed')
+            break
+        node.cycles_done = k + 1
+        node.event('cycle', f'cycle {k + 1} done at {node.now() - node.t0:.0f} s')
+        k += 1
+    node.arm_to(L.TRAVEL_Q, 2.0)
+    node.stop()
+    node.set_state('DONE' if k > 0 else 'FAILED')
+    node.publish_status()
+    time.sleep(1.5)
+    ex.shutdown()
+    rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException, RuntimeError) as e:
+        # Ctrl-C / launch shutdown: rclpy has already invalidated the context, so
+        # nothing more can be published; rover_bridge.py stops the wheels once
+        # /cmd_vel has been quiet for its cmd_timeout (0.5 s)
+        if not isinstance(e, KeyboardInterrupt) and 'context' not in str(e):
+            raise
+        print('autonomous_mission: stopped (shutdown)', flush=True)

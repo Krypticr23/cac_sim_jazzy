@@ -126,7 +126,10 @@ def launch_setup(context):
     wheel_r, track = DRIVE[model]
     description = xacro.process_file(os.path.join(share, 'urdf', f'{model}.urdf.xacro'),
                                      mappings={'lidar_tilt_deg': tilt,
-                                               'lidar_yaw_deg': a['lidar_yaw_deg']}).toxml()
+                                               'lidar_yaw_deg': a['lidar_yaw_deg'],
+                                               # cac_bot only; empty = the sim's mast
+                                               **({k: a[k] for k in MOUNT_ARGS} if model == 'cac_bot' else {})
+                                               }).toxml()
     out = [
         Node(package='rplidar_ros', executable='rplidar_composition', name='rplidar', output='screen',
              parameters=[{'serial_port': a['lidar_port'],
@@ -199,6 +202,8 @@ def launch_setup(context):
                 # a level scan's useful points are close; the tilted one drops its own bucket
                 'icp_range_min': '0.3' if float(tilt) == 0 else '1.2',
                 'icp_ratio': '0.1' if float(tilt) == 0 else '0.2',
+                # a level scan maps well next to depth; the tilted one's ground line does not
+                'grid_sensor': '2' if float(tilt) == 0 else '1',
                 'wheel_odom_topic': '/odom',
                 'odom_source': a['odom_source'],
                 'scan_topic': '/scan',
@@ -211,6 +216,7 @@ def launch_setup(context):
             'model': model,
             'depth_topic': CAM + '/aligned_depth_to_color/image_raw',
             'depth_info_topic': CAM + '/aligned_depth_to_color/camera_info',
+            'rgb_topic': CAM + '/color/image_raw',
             'odom_topic': {'wheel': '/odometry/filtered', 'icp': '/odom_icp',
                            'visual': '/odom_visual'}[a['odom_source']],
         }))
@@ -221,6 +227,12 @@ def launch_setup(context):
                '--conf', a['yolo_conf'], '--max-rate', a['yolo_rate']]
         out.append(ExecuteProcess(cmd=cmd, name='yolo_obstacles', output='screen'))
 
+    # onboard energy log (rulebook), tegrastats -> CSV + Wh; auto = on when tegrastats exists
+    import shutil
+    if a['power_log'] == 'true' or (a['power_log'] == 'auto' and shutil.which('tegrastats')):
+        out.append(ExecuteProcess(cmd=['python3', os.path.join(share, 'scripts', 'jetson_power_log.py')],
+                                  name='jetson_power_log', output='screen'))
+
     if on('rviz'):
         out.append(Node(package='rviz2', executable='rviz2', output='screen',
                         arguments=['-d', os.path.join(share, 'config',
@@ -230,6 +242,9 @@ def launch_setup(context):
 
 # Wheel radius and track (wheel centre to centre), m, per urdf/<model>.urdf.xacro;
 # rover_bridge.py turns /cmd_vel into wheel speeds and ticks into odometry with them.
+# measured sensor mounts, urdf/cac_bot.urdf.xacro (empty = the sim's mast)
+MOUNT_ARGS = ('camera_height', 'camera_pitch_deg', 'lidar_height')
+
 DRIVE = {
     'rover': (0.16, 0.74),
     'cac_bot': (0.0845, 0.4264),
@@ -260,6 +275,9 @@ def generate_launch_description():
             description='lidar yaw on the mast; 180 if forward driving shows up as backward ICP odometry'),
         arg('lidar_tilt_deg', default_value='',
             description='lidar pitch, deg down; empty = 0 for slam_toolbox, 17 for rtabmap'),
+        arg('camera_height', default_value='', description='cac_bot: camera above ground, m (empty: sim 0.80)'),
+        arg('camera_pitch_deg', default_value='', description='cac_bot: camera pitch, deg down (empty: sim 20)'),
+        arg('lidar_height', default_value='', description='cac_bot: lidar above ground, m (empty: sim 0.90)'),
         arg('realsense', default_value='', description='empty = on with rtabmap, off otherwise'),
         arg('profile', default_value='jetson', description="RTAB-Map settings: 'jetson' or 'pc'"),
         arg('lidar_range_max', default_value='0.0', description='RTAB-Map lidar range cap, m; the wall rule'),
@@ -274,6 +292,8 @@ def generate_launch_description():
             description='.engine (TensorRT, exported on the Jetson) or .pt'),
         arg('yolo_conf', default_value='0.35'),
         arg('yolo_rate', default_value='8', description='max YOLO frames/s'),
+        arg('power_log', default_value='auto',
+            description='auto (on a Jetson) | true | false: scripts/jetson_power_log.py -> ~/cac_runs/power_*.csv'),
         arg('rviz', default_value='false'),
         OpaqueFunction(function=launch_setup),
     ])

@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""
+Anchor the SLAM map to the ARENA frame with the start-zone ArUco markers.
+
+    TF  arena -> map            (this node)       the arena frame: (0, 0) = SW corner
+        map   -> odom           (RTAB-Map)        SLAM: loop closures, the occupancy grid
+        odom  -> base_footprint (EKF)             wheels + gyro, no compass
+
+RTAB-Map's map frame starts wherever the rover was switched on, so on its own it
+knows obstacles but not where the excavation zone or the berm target is. The
+rulebook allows markers only in the starting zone and on its walls (Beacon and
+Marker Placement 1-7), and their positions are measured at setup, so this node
+is told them (gen_competition.MARKERS: id, arena x, y, facing yaw) and nothing
+else about the arena. It never reads ground truth.
+
+Per camera frame:
+  1. detect DICT_4X4_50 tags;
+  2. ONE PnP over the corners of every known tag in view, in arena coordinates
+     (tags on different walls are not coplanar, which pins down yaw); a lone tag
+     is solved with IPPE_SQUARE;
+  3. camera pose in the arena -> base_footprint pose in the arena (TF), checked
+     against the camera's known height and the rover being level;
+  4. with map -> base_footprint at the image stamp: arena -> map candidate.
+Frames taken while turning faster than max_turn_rate are skipped (motion blur
+and TF timing turn a turn into a yaw error).
+
+Filtering: the first fix is the median of min_initial candidates (multi-tag ones
+if there are enough). After it, a candidate is blended in (gain_multi for 2+
+tags, gain_single for one tag, the latter only within single_max_range) if it is
+within gate_xy / gate_yaw of the current anchor; outlier_reinit outliers in a row
+re-anchor (the map really did jump) -- only 2+ tag outliers that agree with each
+other count; single-tag outliers are dropped.
+
+    /localization/status   std_msgs/String JSON: initialized, fixes, last fix age,
+                           tags in the last fix, last correction
+    /localization/marker_pose  geometry_msgs/PoseStamped, base_footprint in arena,
+                           per accepted candidate (for logging / evaluation)
+"""
+
+import json
+import math
+import os
+import sys
+import time
+
+import cv2
+import numpy as np
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from cv_bridge import CvBridge
+from geometry_msgs.msg import PoseStamped, TransformStamped
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import CameraInfo, Image, Imu
+from std_msgs.msg import String
+from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformListener
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gen_competition as G      # noqa: E402  (MARKERS, MARKER_SIDE, MARKER_TOP)
+import gen_markers as GM         # noqa: E402  (BORDER_FRACTION)
+
+_NEW_API = hasattr(cv2.aruco, 'ArucoDetector')
+
+
+def yaw_of_q(q):
+    return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+
+
+def wrap(a):
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def mat_of_tf(t):
+    """4x4 from a geometry_msgs Transform."""
+    q = t.rotation
+    x, y, z, w = q.x, q.y, q.z, q.w
+    R = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                  [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                  [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+    M = np.eye(4)
+    M[:3, :3] = R
+    M[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
+    return M
+
+
+def pose2(x, y, yaw):
+    return np.array([x, y, yaw], dtype=float)
+
+
+def compose2(a, b):
+    c, s = math.cos(a[2]), math.sin(a[2])
+    return pose2(a[0] + c * b[0] - s * b[1], a[1] + s * b[0] + c * b[1], wrap(a[2] + b[2]))
+
+
+def inverse2(a):
+    c, s = math.cos(a[2]), math.sin(a[2])
+    return pose2(-c * a[0] - s * a[1], s * a[0] - c * a[1], -a[2])
+
+
+def tag_corners_arena(x, y, yaw, black, centre_z, face_off=0.011):
+    """3D arena coordinates of a tag's four black-square corners, in OpenCV's
+    order (top-left, top-right, bottom-right, bottom-left as seen from the front).
+    The plate's +X face carries the tag; its outward normal is the plate yaw,
+    'up' is +Z, and 'right' (seen from the front) is normal x up."""
+    n = np.array([math.cos(yaw), math.sin(yaw), 0.0])
+    up = np.array([0.0, 0.0, 1.0])
+    right = np.cross(n, up) * -1.0      # seen from the front, i.e. looking along -n
+    c = np.array([x, y, centre_z]) + n * face_off
+    h = black / 2
+    return np.array([c - right * h + up * h, c + right * h + up * h,
+                     c + right * h - up * h, c - right * h - up * h])
+
+
+class MarkerLocalizer(Node):
+    def __init__(self):
+        super().__init__('marker_localizer')
+        p = self.declare_parameter
+        p('image_topic', '/rgbd/image')
+        p('camera_info_topic', '/rgbd/camera_info')
+        p('imu_topic', '/imu')
+        p('arena_frame', 'arena')
+        p('map_frame', 'map')
+        p('base_frame', 'base_footprint')
+        p('max_turn_rate', 0.25)          # rad/s; frames taken faster are skipped
+        p('max_range', 4.5)               # m, camera to the nearest tag used
+        p('single_max_range', 2.0)        # m, a lone tag is trusted only this close
+        p('min_initial', 5)
+        p('gain_multi', 0.3)
+        p('gain_single', 0.1)
+        p('gate_xy', 0.5)
+        p('gate_yaw', math.radians(15))
+        p('outlier_reinit', 8)
+        p('height_tol', 0.12)             # m, solved camera height vs the URDF's
+        p('tilt_tol', math.radians(8))    # solved camera roll/pitch vs the URDF's
+        p('grade_z', 0.0)                 # arena z of the sand surface in this frame
+        # Frames looked at, at most (Hz, wall clock). The camera gives 15; ArUco on
+        # every one of them was a third of a core, and the filter needs only a few
+        # fixes a second (min_initial 5 for the first, then a slow blend). 0 = all.
+        p('max_rate', 5.0)
+        g = lambda n: self.get_parameter(n).value     # noqa: E731
+        self.arena, self.map, self.base = g('arena_frame'), g('map_frame'), g('base_frame')
+
+        black = G.MARKER_SIDE / (1 + 2 * GM.BORDER_FRACTION)
+        centre_z = g('grade_z') + G.MARKER_TOP - G.MARKER_SIDE / 2
+        self.black = black
+        self.tags = {mid: tag_corners_arena(x, y, yaw, black, centre_z) for mid, x, y, yaw in G.MARKERS}
+        d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        if _NEW_API:
+            self._det = cv2.aruco.ArucoDetector(d, cv2.aruco.DetectorParameters())
+            self.detect = lambda img: self._det.detectMarkers(img)
+        else:
+            prm = cv2.aruco.DetectorParameters_create()
+            self.detect = lambda img: cv2.aruco.detectMarkers(img, d, parameters=prm)
+
+        self.bridge = CvBridge()
+        self.K = self.D = None
+        self.cam_frame = None
+        self.T_base_cam = None
+        self.R_base_imu = None
+        self.turn_rate = 0.0
+        self.anchor = None                # arena -> map, (x, y, yaw)
+        self.cands = []
+        self.fixes = 0
+        self.outliers = 0
+        self.out_run = []
+        self.last_fix_t = None
+        self.last = {}
+        self.last_frame_t = 0.0
+
+        self.tf_buf = Buffer(cache_time=Duration(seconds=30))
+        self.tf_listener = TransformListener(self.tf_buf, None, spin_thread=True)
+        self.tf_pub = TransformBroadcaster(self)
+        self.status_pub = self.create_publisher(String, '/localization/status', 10)
+        self.pose_pub = self.create_publisher(PoseStamped, '/localization/marker_pose', 10)
+        self.create_subscription(CameraInfo, g('camera_info_topic'), self.on_info, 10)
+        self.create_subscription(Image, g('image_topic'), self.on_image, qos_profile_sensor_data)
+        self.create_subscription(Imu, g('imu_topic'), self.on_imu, qos_profile_sensor_data)
+        self.create_timer(0.05, self.publish_tf)
+        self.create_timer(1.0, self.publish_status)
+        self.get_logger().info(f'{len(self.tags)} start-zone tags, black side {black:.4f} m; '
+                               f'waiting for a fix to publish {self.arena} -> {self.map}')
+
+    # ------------------------------------------------------------------ io
+    def on_info(self, m):
+        if self.K is None and m.k[0] > 0:
+            self.K = np.array(m.k, dtype=float).reshape(3, 3)
+            self.D = np.array(m.d, dtype=float) if len(m.d) else np.zeros(5)
+            self.cam_frame = m.header.frame_id
+
+    def on_imu(self, m):
+        """Yaw rate about the BASE's z axis. The sim's imu_link is level with the
+        base, but the RealSense D435i reports in camera_imu_optical_frame (z
+        forward, y down): its angular_velocity.z is roll, and a turn shows on y."""
+        w = np.array([m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z])
+        if self.R_base_imu is None and m.header.frame_id:
+            try:
+                self.R_base_imu = mat_of_tf(self.lookup(self.base, m.header.frame_id, Time()).transform)[:3, :3]
+                self.get_logger().info(f'IMU frame {m.header.frame_id}: yaw rate taken about {self.base} z')
+            except TransformException:
+                pass
+        if self.R_base_imu is not None:
+            w = self.R_base_imu @ w
+        self.turn_rate = abs(float(w[2]))
+
+    def lookup(self, target, source, stamp):
+        return self.tf_buf.lookup_transform(target, source, stamp, timeout=Duration(seconds=0.05))
+
+    # ------------------------------------------------------------------ fix
+    def on_image(self, msg):
+        if self.K is None or self.turn_rate > self.get_parameter('max_turn_rate').value:
+            return
+        rate = self.get_parameter('max_rate').value
+        t = time.monotonic()
+        if rate > 0 and t - self.last_frame_t < 1.0 / rate:
+            return
+        self.last_frame_t = t
+        img = self.bridge.imgmsg_to_cv2(msg, 'mono8')
+        corners, ids, _ = self.detect(img)
+        if ids is None:
+            return
+        cam = msg.header.frame_id or self.cam_frame
+        stamp = Time.from_msg(msg.header.stamp)
+        try:
+            if self.T_base_cam is None:
+                self.T_base_cam = mat_of_tf(self.lookup(self.base, cam, Time()).transform)
+            tf_mb = self.lookup(self.map, self.base, stamp).transform
+        except TransformException:
+            return
+        obj, imgp, used = [], [], []
+        for c, i in zip(corners, ids.flatten()):
+            if int(i) in self.tags:
+                obj.append(self.tags[int(i)])
+                imgp.append(c.reshape(4, 2))
+                used.append(int(i))
+        if not used:
+            return
+        obj = np.concatenate(obj).astype(np.float64)
+        imgp = np.concatenate(imgp).astype(np.float64)
+        if len(used) == 1:
+            h = self.black / 2
+            local = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]], dtype=np.float64)
+            ok, rvec, tvec = cv2.solvePnP(local, imgp, self.K, self.D, flags=cv2.SOLVEPNP_IPPE_SQUARE)
+            if not ok:
+                return
+            # tag-local -> arena: the same corners, so fit the rigid transform
+            R_tc, _ = cv2.Rodrigues(rvec)
+            cam_pts = (R_tc @ local.T + tvec).T             # corners in the camera
+            T_cam_arena = self.rigid(obj, cam_pts)
+        else:
+            ok, rvec, tvec = cv2.solvePnP(obj, imgp, self.K, self.D, flags=cv2.SOLVEPNP_SQPNP)
+            if not ok:
+                return
+            ok, rvec, tvec = cv2.solvePnP(obj, imgp, self.K, self.D, rvec, tvec, True,
+                                          flags=cv2.SOLVEPNP_ITERATIVE)
+            R_ca, _ = cv2.Rodrigues(rvec)
+            T_cam_arena = np.eye(4)
+            T_cam_arena[:3, :3] = R_ca
+            T_cam_arena[:3, 3] = tvec.flatten()
+        T_arena_cam = np.linalg.inv(T_cam_arena)
+        rng = min(np.linalg.norm(T_cam_arena[:3, :3] @ self.tags[i].mean(axis=0) + T_cam_arena[:3, 3])
+                  for i in used)
+        g = lambda n: self.get_parameter(n).value     # noqa: E731
+        if rng > g('max_range') or (len(used) == 1 and rng > g('single_max_range')):
+            self.last = {'rejected': 'range', 'range': round(float(rng), 2), 'tags': used}
+            return
+        # the camera's height and tilt must be what the URDF says
+        T_arena_base = T_arena_cam @ np.linalg.inv(self.T_base_cam)
+        z_err = T_arena_base[2, 3] - g('grade_z')
+        zb = T_arena_base[:3, 2]                            # base z axis in the arena
+        tilt = math.acos(max(-1.0, min(1.0, zb[2])))
+        if abs(z_err) > g('height_tol') or tilt > g('tilt_tol'):
+            self.last = {'rejected': 'geometry', 'z_err': round(float(z_err), 3),
+                         'tilt_deg': round(math.degrees(tilt), 1), 'tags': used}
+            return
+        base_arena = pose2(T_arena_base[0, 3], T_arena_base[1, 3],
+                           math.atan2(T_arena_base[1, 0], T_arena_base[0, 0]))
+        base_map = pose2(tf_mb.translation.x, tf_mb.translation.y, yaw_of_q(tf_mb.rotation))
+        cand = compose2(base_arena, inverse2(base_map))     # arena -> map
+        self.accept(cand, len(used), rng, base_arena, msg.header.stamp)
+
+    @staticmethod
+    def rigid(src, dst):
+        """4x4 T with T @ src = dst (Kabsch), points as rows."""
+        cs, cd = src.mean(axis=0), dst.mean(axis=0)
+        H = (src - cs).T @ (dst - cd)
+        U, _, Vt = np.linalg.svd(H)
+        d = np.sign(np.linalg.det(Vt.T @ U.T))
+        R = Vt.T @ np.diag([1, 1, d]) @ U.T
+        T = np.eye(4)
+        T[:3, :3] = R
+        T[:3, 3] = cd - R @ cs
+        return T
+
+    def accept(self, cand, ntags, rng, base_arena, stamp):
+        g = lambda n: self.get_parameter(n).value     # noqa: E731
+        self.last = {'tags': ntags, 'range': round(float(rng), 2),
+                     'base_arena': [round(float(v), 3) for v in base_arena]}
+        if self.anchor is None:
+            self.cands.append((ntags, cand))
+            multi = [c for n, c in self.cands if n >= 2]
+            pool = multi if len(multi) >= g('min_initial') else (
+                [c for _, c in self.cands] if len(self.cands) >= 3 * g('min_initial') else None)
+            if pool is None:
+                return
+            arr = np.array(pool)
+            yaw = math.atan2(np.median(np.sin(arr[:, 2])), np.median(np.cos(arr[:, 2])))
+            self.anchor = pose2(np.median(arr[:, 0]), np.median(arr[:, 1]), yaw)
+            self.get_logger().info(f'anchored: arena -> map ({self.anchor[0]:.3f}, {self.anchor[1]:.3f}, '
+                                   f'{math.degrees(self.anchor[2]):.1f} deg) from {len(pool)} candidates')
+            self.fixes += 1
+            self.last_fix_t = self.now_s()
+            self.cands = []
+            return
+        dxy = math.hypot(cand[0] - self.anchor[0], cand[1] - self.anchor[1])
+        dyaw = abs(wrap(cand[2] - self.anchor[2]))
+        if dxy > g('gate_xy') or dyaw > g('gate_yaw'):
+            self.last['outlier'] = [round(dxy, 3), round(math.degrees(dyaw), 1)]
+            # Only multi-tag outliers that agree WITH EACH OTHER may move the anchor: a
+            # single tag is ambiguous (a plate seen from behind, the IPPE flip), and a
+            # run of unrelated outliers is noise, not a map jump (2026-12-10: eight
+            # single-tag fixes of one marker seen from behind re-anchored 180 deg off).
+            if ntags < 2:
+                return
+            ref = self.out_run[0] if self.out_run else None
+            if ref is None or math.hypot(cand[0] - ref[0], cand[1] - ref[1]) > g('gate_xy') or \
+                    abs(wrap(cand[2] - ref[2])) > g('gate_yaw'):
+                self.out_run = []
+            self.out_run.append(cand)
+            self.outliers = len(self.out_run)
+            if self.outliers >= g('outlier_reinit'):
+                arr = np.array(self.out_run)
+                yaw = math.atan2(np.median(np.sin(arr[:, 2])), np.median(np.cos(arr[:, 2])))
+                self.anchor = pose2(np.median(arr[:, 0]), np.median(arr[:, 1]), yaw)
+                self.get_logger().warn(f'{self.outliers} consistent multi-tag outliers: re-anchored to '
+                                       f'({self.anchor[0]:.3f}, {self.anchor[1]:.3f}, '
+                                       f'{math.degrees(self.anchor[2]):.1f} deg)')
+                self.out_run, self.outliers = [], 0
+                self.fixes += 1
+                self.last_fix_t = self.now_s()
+            return
+        self.out_run, self.outliers = [], 0
+        k = g('gain_multi') if ntags >= 2 else g('gain_single')
+        self.anchor = pose2(self.anchor[0] + k * (cand[0] - self.anchor[0]),
+                            self.anchor[1] + k * (cand[1] - self.anchor[1]),
+                            wrap(self.anchor[2] + k * wrap(cand[2] - self.anchor[2])))
+        self.fixes += 1
+        self.last_fix_t = self.now_s()
+        self.last['correction'] = [round(dxy * k, 3), round(math.degrees(dyaw) * k, 2)]
+        ps = PoseStamped()
+        ps.header.frame_id, ps.header.stamp = self.arena, stamp
+        ps.pose.position.x, ps.pose.position.y = float(base_arena[0]), float(base_arena[1])
+        ps.pose.orientation.z, ps.pose.orientation.w = math.sin(base_arena[2] / 2), math.cos(base_arena[2] / 2)
+        self.pose_pub.publish(ps)
+
+    # ------------------------------------------------------------------ out
+    def now_s(self):
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def publish_tf(self):
+        if self.anchor is None:
+            return
+        t = TransformStamped()
+        # stamped a little ahead, as AMCL does, so lookups at sensor stamps never extrapolate
+        t.header.stamp = (self.get_clock().now() + Duration(seconds=0.2)).to_msg()
+        t.header.frame_id, t.child_frame_id = self.arena, self.map
+        t.transform.translation.x, t.transform.translation.y = float(self.anchor[0]), float(self.anchor[1])
+        t.transform.rotation.z = math.sin(self.anchor[2] / 2)
+        t.transform.rotation.w = math.cos(self.anchor[2] / 2)
+        self.tf_pub.sendTransform(t)
+
+    def publish_status(self):
+        s = {'initialized': self.anchor is not None, 'fixes': self.fixes,
+             'pending_candidates': len(self.cands),
+             'last_fix_age': None if self.last_fix_t is None else round(self.now_s() - self.last_fix_t, 1),
+             'anchor': None if self.anchor is None else [round(float(v), 4) for v in self.anchor],
+             'last': self.last}
+        self.status_pub.publish(String(data=json.dumps(s)))
+
+
+def main():
+    rclpy.init()
+    n = MarkerLocalizer()
+    try:
+        rclpy.spin(n)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+
+
+if __name__ == '__main__':
+    main()
