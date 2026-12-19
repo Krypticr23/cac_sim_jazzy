@@ -77,7 +77,12 @@ for dev in /dev/rplidar /dev/rover_mcu; do
 done
 
 set +u   # the ROS setup scripts read unset variables
-source /opt/ros/humble/setup.bash
+# The installed ROS: jazzy on JetPack 7 (Ubuntu 24.04), humble on JetPack 6. ROS_DISTRO=... in
+# the settings file overrides.
+if [ -z "${ROS_DISTRO:-}" ]; then
+  for d in jazzy humble; do [ -f /opt/ros/$d/setup.bash ] && { ROS_DISTRO=$d; break; }; done
+fi
+source /opt/ros/${ROS_DISTRO:?no ROS 2 under /opt/ros}/setup.bash
 source "$WS/install/setup.bash"
 set -u
 echo "ros2 launch cac_rover $LAUNCH_FILE $LAUNCH_ARGS (ROS_DOMAIN_ID=$ROS_DOMAIN_ID)"

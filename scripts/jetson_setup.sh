@@ -1,8 +1,10 @@
 #!/bin/bash
 # One-time setup of a Jetson Orin Nano for the real rover (README, "Jetson Orin Nano").
 #
-#   JetPack 6.x (Ubuntu 22.04)  ->  ROS 2 Humble from apt; this script assumes it is
-#                                   installed already (docs.ros.org, "Ubuntu (deb packages)").
+#   JetPack 7.2+ (Ubuntu 24.04)  ->  ROS 2 Jazzy  (the target)
+#   JetPack 6.x  (Ubuntu 22.04)  ->  ROS 2 Humble (still works)
+#   The ROS distro follows the Ubuntu release. If /opt/ros/<distro> is missing (fresh flash)
+#   this script adds the ROS apt source and installs ros-<distro>-ros-base first.
 #   ~/cac_ws/src/cac_sim_main   ->  this repo (clone or symlink)
 #
 #   bash scripts/jetson_setup.sh            # packages, udev, build, power mode
@@ -14,12 +16,37 @@
 # motor controller.
 set -euo pipefail
 
-DISTRO=${ROS_DISTRO:-humble}
+# shellcheck disable=SC1091
+. /etc/os-release
+case "${UBUNTU_CODENAME:-$VERSION_CODENAME}" in
+  noble) DEFAULT_DISTRO=jazzy;;     # JetPack 7.2+
+  jammy) DEFAULT_DISTRO=humble;;    # JetPack 6.x
+  *) echo "Ubuntu ${VERSION_ID:-?} is not 24.04 or 22.04: set ROS_DISTRO=... yourself" >&2; DEFAULT_DISTRO=;;
+esac
+DISTRO=${ROS_DISTRO:-$DEFAULT_DISTRO}
+[ -n "$DISTRO" ] || exit 1
 POWER_MODE=${POWER_MODE:-15W}     # POWER_MODE=MAXN_SUPER bash jetson_setup.sh for full speed
 MAX_PERF=0; YOLO=0
 for a in "$@"; do case $a in --max-perf) MAX_PERF=1;; --yolo) YOLO=1;; esac; done
 WS=${WS:-$HOME/cac_ws}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+
+if [ -r /etc/nv_tegra_release ]; then echo "== $(head -1 /etc/nv_tegra_release)  (R39+ = JetPack 7, R36 = JetPack 6)"; fi
+
+if [ ! -f /opt/ros/$DISTRO/setup.bash ]; then
+  echo "== ROS 2 $DISTRO not installed: adding the ROS apt source (docs.ros.org, Ubuntu deb packages)"
+  sudo apt-get update
+  sudo apt-get install -y curl software-properties-common locales
+  sudo add-apt-repository -y universe
+  sudo locale-gen en_US en_US.UTF-8
+  ver=$(curl -fsSL https://api.github.com/repos/ros-infrastructure/ros-apt-source/releases/latest \
+        | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+  curl -fL -o /tmp/ros2-apt-source.deb \
+    "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ver}/ros2-apt-source_${ver}.$(. /etc/os-release && echo "$UBUNTU_CODENAME")_all.deb"
+  sudo dpkg -i /tmp/ros2-apt-source.deb
+  sudo apt-get update
+  sudo apt-get install -y ros-$DISTRO-ros-base ros-dev-tools
+fi
 
 echo "== ROS packages for $DISTRO"
 sudo apt-get update
@@ -29,9 +56,13 @@ sudo apt-get install -y \
   ros-$DISTRO-robot-state-publisher ros-$DISTRO-teleop-twist-keyboard \
   ros-$DISTRO-nav2-map-server ros-$DISTRO-cv-bridge python3-serial python3-colcon-common-extensions \
   ros-$DISTRO-navigation2 ros-$DISTRO-spatio-temporal-voxel-layer python3-numpy python3-pil
-# python3-opencv is NOT installed here: JetPack ships OpenCV 4.8 (cv2.aruco is in it,
-# marker_localizer.py handles both APIs) and the apt one would shadow it. Check with
-#   python3 -c "import cv2; print(cv2.__version__, hasattr(cv2, 'aruco'))"
+# OpenCV: keep JetPack's own if it has cv2.aruco (JetPack 6 ships 4.8; marker_localizer.py
+# handles the old and new aruco API). Otherwise Ubuntu's python3-opencv (24.04: 4.6, has aruco).
+if python3 -c "import cv2, sys; sys.exit(0 if hasattr(cv2, 'aruco') else 1)" 2>/dev/null; then
+  echo "   OpenCV $(python3 -c 'import cv2; print(cv2.__version__)') with aruco: kept"
+else
+  echo "   no OpenCV with aruco: installing python3-opencv"; sudo apt-get install -y python3-opencv
+fi
 
 echo "== udev: fixed names /dev/rplidar (CP210x), /dev/rover_mcu (CH340/CH9102) and serial access for $USER"
 # The RPLidar's USB adapter is a Silicon Labs CP2102 (10c4:ea60).
@@ -69,7 +100,7 @@ if [ "$MAX_PERF" = 1 ]; then sudo jetson_clocks || true; fi
 if [ "$YOLO" = 1 ]; then
   echo "== YOLO venv at $WS/yolo_venv"
   # --system-site-packages: ROS (rclpy, cv_bridge) and JetPack's TensorRT come from
-  # the system. numpy < 2: cv_bridge is built against numpy 1.x.
+  # the system. numpy < 2: cv_bridge is built against numpy 1.x (24.04 and 22.04 both).
   sudo apt-get install -y python3-venv python3-pip
   python3 -m venv --system-site-packages "$WS/yolo_venv"
   "$WS/yolo_venv/bin/pip" install -U pip
@@ -78,7 +109,8 @@ if [ "$YOLO" = 1 ]; then
 
   NEXT, by hand (versions move; follow the Ultralytics "NVIDIA Jetson" guide for
   your JetPack): replace the CPU torch/torchvision that pip just pulled with
-  NVIDIA's CUDA wheels for JetPack 6, then check
+  NVIDIA's CUDA wheels for YOUR JetPack (7.2 = CUDA 13 + Python 3.12;
+  6.x = CUDA 12 + Python 3.10; a wheel for the other one will not load), then check
       ~/cac_ws/yolo_venv/bin/python -c "import torch; print(torch.cuda.is_available())"
   Then build the TensorRT engine ON THIS BOARD (an engine only runs on the GPU
   and TensorRT version it was built with):

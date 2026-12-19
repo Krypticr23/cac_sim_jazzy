@@ -87,7 +87,7 @@ def include(path, args):
 def slam_toolbox(params):
     """slam_toolbox online async, started so it actually maps on either ROS distro.
 
-    Humble (the Jetson): a plain node that starts mapping on its own. Jazzy and
+    Humble (JetPack 6): a plain node that starts mapping on its own. Jazzy (JetPack 7, the sim) and
     later: a lifecycle node. Started as a plain Node there it sits 'unconfigured'
     for good (no /map, no map->odom, no error), so configure and then activate it,
     as slam_toolbox's own launch files do. Measured 2026-11-08 on the laptop.

@@ -76,7 +76,7 @@ def resolved_params(src, use_sim_time, profile, model='rover', odom_topic='/odom
     with open(src) as f:
         doc = yaml.safe_load(f)
 
-    # The yaml carries Humble's 'pkg/Class' plugin names (the Jetson runs
+    # The yaml carries Humble's 'pkg/Class' plugin names (JetPack 6 runs
     # Humble); Jazzy's Nav2 only declares 'pkg::Class' and refuses the rest
     # ("class nav2_smac_planner/SmacPlannerHybrid ... does not exist").
     humble = os.environ.get('ROS_DISTRO', 'humble') == 'humble'

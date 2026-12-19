@@ -1,5 +1,5 @@
-# Nav2 for the CAC rover (launch/nav.launch.py). Works on Humble (the Jetson) and
-# Jazzy (the sim). These are the Jetson-sized rates; profile:=pc in the launch raises
+# Nav2 for the CAC rover (launch/nav.launch.py). Works on Jazzy (sim; Jetson on JetPack 7) and
+# Humble (Jetson on JetPack 6). These are the Jetson-sized rates; profile:=pc in the launch raises
 # them. Frames: map (RTAB-Map) -> odom (EKF) -> base_footprint -> pivot_link.
 #
 # Steering point: robot_base_frame is pivot_link, 0.30 m ahead of base_footprint,

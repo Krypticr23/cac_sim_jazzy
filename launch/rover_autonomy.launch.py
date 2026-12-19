@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-The sim's FULL-AUTONOMY stack on the REAL cac_bot (Jetson Orin Nano, Humble):
+The sim's FULL-AUTONOMY stack on the REAL cac_bot (Jetson Orin Nano: JetPack 7.2 + Jazzy, or JetPack 6 + Humble):
 the same nodes autonomy.launch.py runs in Gazebo, on the real sensors and the
 team's ESP32 drive link, on the wall clock.
 
