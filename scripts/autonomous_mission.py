@@ -358,6 +358,41 @@ class AutoLoader(L.Loader):
                 return False
         return True
 
+    GOAL_MARGIN = 0.12      # m kept between the body box and a lethal cell at a goal
+
+    def spot_clear(self, x, y, yaw, lethal, margin=None):
+        """True if the body box at arena pose (x, y, yaw), grown by `margin`, covers no
+        lethal cell. The inflated band (cost 253) is NOT enough: it marks only where the
+        steering point must not go, while the box reaches past it."""
+        m = self.GOAL_MARGIN if margin is None else margin
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        for bx in np.arange(self.BODY_R - m, self.BODY_F + m + 1e-6, 0.05):
+            for by in np.arange(-self.BODY_HW - m, self.BODY_HW + m + 1e-6, 0.05):
+                if lethal(x + c * bx - s_ * by, y + s_ * bx + c * by):
+                    return False
+        return True
+
+    def clear_goal(self, x, y, yaw, lethal=None, reach=0.8):
+        """(x, y), or the nearest pose within `reach` m (same heading, inside the arena)
+        whose body box is clear (spot_clear). None if no such pose. The costmap not
+        being available leaves the goal as it is. 2026-12-19, random 42: the first pile
+        look-out (6.90, 2.50) put the rover's side 0.0 m from boulder 5 (6.98, 2.29), and
+        Nav2 rubbed past it chasing a goal the body could not reach."""
+        lethal = lethal or self.lethal_probe()
+        if lethal is None or self.spot_clear(x, y, yaw, lethal):
+            return x, y
+        cands = sorted(((dx, dy) for dx in np.arange(-reach, reach + 1e-6, 0.1)
+                        for dy in np.arange(-reach, reach + 1e-6, 0.1)
+                        if 0 < math.hypot(dx, dy) <= reach + 1e-6),
+                       key=lambda d: math.hypot(*d))
+        for dx, dy in cands:
+            gx, gy = x + dx, y + dy
+            if not (0.5 <= gx <= A.ARENA_X - 0.5 and 0.5 <= gy <= A.ARENA_Y - 0.5):
+                continue
+            if self.spot_clear(gx, gy, yaw, lethal):
+                return float(gx), float(gy)
+        return None
+
     def straight(self, v, lane_y, until, timeout=30, stall=None, heading=0.0):
         """Loader.straight, but a REVERSE move also ends when the rear would come within
         EDGE_MARGIN of the arena edge, or within 0.1 m of a mapped obstacle behind it
@@ -472,15 +507,31 @@ class AutoLoader(L.Loader):
             'events': self.events[-40:]})))
 
     # ------------------------------------------------------------------ nav
-    def nav_to(self, x, y, yaw, timeout=150.0, tries=3):
+    def nav_to(self, x, y, yaw, timeout=150.0, tries=3, adjust=False):
         """Nav2 to the base_footprint pose (x, y, yaw) in the arena. The goal is
         sent in map (Nav2's global frame) as the pivot_link pose, which is what
-        Nav2 steers. Returns True on success."""
+        Nav2 steers. Returns True on success.
+
+        adjust=True, for goals that only need to be NEAR a spot (the pile look-outs):
+        a goal whose body box would touch a mapped obstacle moves to the nearest clear
+        pose (clear_goal), before sending and again whenever the map changes under it
+        on the way (obstacles near the goal are often only mapped on the approach)."""
         if not self.nav.wait_for_server(timeout_sec=30.0):
             self.event('error', 'navigate_to_pose server not up')
             return False
-        k, resends = 0, 0
+        k, resends, moves = 0, 0, 0
+        x0, y0 = x, y
         while k < tries:
+            if adjust:
+                g2 = self.clear_goal(x0, y0, yaw)
+                if g2 is None:
+                    self.event('nav', f'goal ({x0:.2f}, {y0:.2f}) blocked by mapped obstacles, '
+                                      f'no clear pose within 0.8 m')
+                    return False
+                if math.hypot(g2[0] - x, g2[1] - y) > 1e-3:
+                    self.event('nav', f'goal ({x0:.2f}, {y0:.2f}) too close to a mapped obstacle: '
+                                      f'moved to ({g2[0]:.2f}, {g2[1]:.2f})')
+                x, y = g2
             try:
                 M = tf_matrix(self.tf.lookup_transform('map', 'arena', Time()).transform)
             except TransformException as e:
@@ -509,7 +560,15 @@ class AutoLoader(L.Loader):
             arrived = False
             tripped = None
             jumps0 = self.safety.get('anchor_jumps', 0)
+            t_check = self.now()
             while not rf.done():
+                if adjust and moves < 4 and self.now() - t_check > 2.0:
+                    t_check = self.now()
+                    lethal = self.lethal_probe()
+                    if lethal is not None and not self.spot_clear(x, y, yaw, lethal):
+                        gh.cancel_goal_async()
+                        tripped = 'retarget'
+                        break
                 trip = self.safety_trip(t0)
                 if trip:
                     gh.cancel_goal_async()
@@ -537,6 +596,9 @@ class AutoLoader(L.Loader):
                 else:
                     t_near = None
                 time.sleep(0.1)
+            if tripped == 'retarget':
+                moves += 1
+                continue            # the top of the loop finds the new clear pose
             if tripped == 'resend':
                 resends += 1
                 self.stop(0.3)
@@ -664,7 +726,7 @@ def find_pile(node, log, ys=LOOK_YS):
         # one try, capped: a look-out that Nav2 cannot reach first time rarely
         # becomes reachable, and three tries cost ~120 s (2026-12-14, oversize and
         # crater_route seed 1); the next look-out is the better bet
-        if not node.nav_to(LOOK_X, y, 0.0, timeout=60.0, tries=1):
+        if not node.nav_to(LOOK_X, y, 0.0, timeout=60.0, tries=1, adjust=True):
             continue
         for yaw in (0.0, 0.6, -0.6):
             if not node.turn_clear(yaw):
@@ -863,6 +925,10 @@ def main():
     rclpy.init()
     node = AutoLoader(sim_time=not args.real, drive_only=args.drive_only)
     node.nose, node.face_gap, node.berm_gap = args.nose, args.face_gap, args.berm_gap
+    if args.drive_only:
+        # no arm: the body box ends at the chassis nose, not the folded arm's 0.50 m
+        # (turn_clear skipped look headings in the clear, 2026-12-19 random 42)
+        node.BODY_F = args.nose
     # Single-threaded: every callback here is short (TF, the cloud, timers, action
     # futures the main thread polls), and rclpy's MultiThreadedExecutor costs far
     # more just to dispatch: measured 2026-12-11 against a running sim (~500 Hz

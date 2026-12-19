@@ -43,6 +43,9 @@ import loader_mission as L      # noqa: E402
 
 WHEELS = [(0.1457, 0.2087), (0.1457, -0.2177), (-0.1543, 0.2087), (-0.1543, -0.2177)]
 BODY = (0.50, -0.25, 0.27)       # front, rear, half-width from base_footprint (arm folded)
+# drive_only:=true runs have no arm: the front is the chassis nose (launch arg nose,
+# 0.24 = the arm-pivot lugs). Scored with the folded arm's 0.50 they showed contacts
+# the arm-free body never made (2026-12-19, random 42: nose 16 cm off the boulder).
 GRADE_TOL = 0.03
 
 
@@ -163,6 +166,14 @@ def main():
     ap.add_argument('--grace', type=float, default=30.0)
     a, _ = ap.parse_known_args()
     layout = json.load(open(os.path.join(a.run_dir, 'layout.json')))
+    global BODY
+    try:
+        la = json.load(open(os.path.join(a.run_dir, 'launch_args.json')))
+    except (OSError, ValueError):
+        la = {}
+    if str(la.get('drive_only', 'false')).lower() == 'true':
+        BODY = (float(la.get('nose', 0.24)), BODY[1], BODY[2])
+        print(f'evaluate_run: drive-only body, front {BODY[0]:.2f} m', flush=True)
     L.use_model('cac_bot', 'front')
     rclpy.init()
     n = Referee(layout)
