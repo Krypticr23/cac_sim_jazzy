@@ -48,6 +48,7 @@ def main():
         signal.signal(sig, lambda *_: stop.__setitem__(0, True))
     t0 = last = time.monotonic()
     wh, peak, n, wsum = 0.0, 0.0, 0, 0.0
+    unmatched = 0
     with open(a.out, 'w') as f:
         f.write('t_s,power_w,energy_wh,cpu_pct,gpu_pct\n')
         print(f'jetson_power_log: {a.out}', flush=True)
@@ -57,6 +58,10 @@ def main():
                 break
             m = RAIL.search(line)
             if not m:
+                unmatched += 1
+                if unmatched == 5 and n == 0:   # a JetPack whose tegrastats names the rail differently
+                    print('jetson_power_log: WARNING no VDD_IN/POM_5V_IN in tegrastats output, '
+                          'nothing logged; a line looks like:\n  ' + line.strip(), flush=True)
                 continue
             now = time.monotonic()
             w = int(m.group(2)) / 1000.0
@@ -65,7 +70,7 @@ def main():
             n, wsum, peak = n + 1, wsum + w, max(peak, w)
             c = CPU.search(line)
             g = GPU.search(line)
-            f.write(f'{now - t0:.1f},{w:.2f},{wh:.4f},{cpu_mean(c.group(1)) if c else ""},'
+            f.write(f'{now - t0:.1f},{w:.2f},{wh:.4f},{f"{cpu_mean(c.group(1)):.1f}" if c and cpu_mean(c.group(1)) != "" else ""},'
                     f'{g.group(1) if g else ""}\n')
             f.flush()
         p.terminate()

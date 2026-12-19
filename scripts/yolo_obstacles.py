@@ -30,7 +30,7 @@ On the real rover (Jetson Orin Nano + RealSense), see README "Jetson Orin Nano":
 
 --real = wall clock + the realsense2_camera topics (aligned depth). A .engine
 is a TensorRT export, built ON the Jetson (yolo export model=best.pt
-format=engine half=True imgsz=640); it is several times faster there than the
+format=engine quantize=16 imgsz=640; older ultralytics: half=True); it is several times faster there than the
 .pt. --max-rate caps the frames per second so YOLO leaves the CPU/GPU to
 RTAB-Map.
 """
@@ -76,7 +76,11 @@ class YoloObstacles(Node):
             self.model.set_classes(args.classes)
         self.conf = args.conf
         self.imgsz = args.imgsz
-        self.half = args.half
+        # FP16: newer ultralytics (8.4.x, 2026) renamed half= to quantize=16 and warns on
+        # EVERY predict call when given half=; older releases only know half=.
+        from ultralytics.cfg import DEFAULT_CFG_DICT
+        self.precision = ({'quantize': 16 if args.half else None} if 'quantize' in DEFAULT_CFG_DICT
+                          else {'half': args.half})
         self.device = args.device
         self.min_dt = 1.0 / args.max_rate if args.max_rate > 0 else 0.0
         self.last_t = None
@@ -129,7 +133,7 @@ class YoloObstacles(Node):
         # the whole 640x480 frame each time (Jetson CPU)
         depth = self.bridge.imgmsg_to_cv2(dep, 'passthrough')
         scale = 0.001 if dep.encoding == '16UC1' else 1.0
-        res = self.model.predict(img, conf=self.conf, imgsz=self.imgsz, half=self.half,
+        res = self.model.predict(img, conf=self.conf, imgsz=self.imgsz, **self.precision,
                                  device=self.device, verbose=False)[0]
         self.stats['frames'] += 1
         self.stats['boxes'] += len(res.boxes)
@@ -238,7 +242,7 @@ def main():
     ap.add_argument('--depth-topic', help='must be depth ALIGNED to the colour image')
     ap.add_argument('--info-topic')
     ap.add_argument('--imgsz', type=int, default=640, help='inference size; a .engine is fixed to its export size')
-    ap.add_argument('--half', action='store_true', help='FP16 (a .engine exported with half=True is FP16 anyway)')
+    ap.add_argument('--half', action='store_true', help='FP16 (a .engine exported FP16 is FP16 anyway)')
     ap.add_argument('--device', default=None, help="e.g. 0 or cpu; default: ultralytics picks")
     ap.add_argument('--max-rate', type=float, default=0.0, help='max frames/s processed, 0 = as fast as it can')
     args = ap.parse_args()

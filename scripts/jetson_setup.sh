@@ -81,7 +81,7 @@ echo "== build cac_sim (the Gazebo exec_depends are not needed on the rover; col
 mkdir -p "$WS/src"
 [ -e "$WS/src/cac_sim_main" ] || ln -s "$REPO" "$WS/src/cac_sim_main"
 # shellcheck disable=SC1090
-source /opt/ros/$DISTRO/setup.bash
+set +u; source /opt/ros/$DISTRO/setup.bash; set -u   # ROS setup scripts read unset variables
 cd "$WS" && colcon build --symlink-install --packages-select cac_sim
 
 echo "== power mode: $POWER_MODE (by name; numbers differ between JetPack releases)"
@@ -105,7 +105,9 @@ if [ "$YOLO" = 1 ]; then
   python3 -m venv --system-site-packages "$WS/yolo_venv"
   "$WS/yolo_venv/bin/pip" install -U pip
   "$WS/yolo_venv/bin/pip" install 'numpy<2' ultralytics
-  cat <<'EOF'
+  # FP16 export flag: quantize=16 in newer ultralytics, half=True in older ones
+  FP16=$("$WS/yolo_venv/bin/python" -c "from ultralytics.cfg import DEFAULT_CFG_DICT as d; print('quantize=16' if 'quantize' in d else 'half=True')")
+  cat <<EOF
 
   NEXT, by hand (versions move; follow the Ultralytics "NVIDIA Jetson" guide for
   your JetPack): replace the CPU torch/torchvision that pip just pulled with
@@ -115,7 +117,7 @@ if [ "$YOLO" = 1 ]; then
   Then build the TensorRT engine ON THIS BOARD (an engine only runs on the GPU
   and TensorRT version it was built with):
       cd ~/cac_ws/yolo_models
-      ~/cac_ws/yolo_venv/bin/yolo export model=best.pt format=engine half=True imgsz=640 device=0
+      ~/cac_ws/yolo_venv/bin/yolo export model=best.pt format=engine $FP16 imgsz=640 device=0
 EOF
 fi
 echo "== done. Log out and back in for the dialout group."
