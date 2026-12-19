@@ -9,7 +9,7 @@ RTAB-Map for the CAC arena.
 
 SENSORS
 -------
-RealSense D455-class RGB-D on the mast at 0.80 m, and a 2D RPLidar-class
+RealSense D455-class RGB-D on the mast at 0.60 m, and a 2D RPLidar-class
 scanner on the mast top at 0.90 m PITCHED 17 deg DOWN, so its plane meets the
 ground ~2.9 m ahead (rover.urdf.xacro). The RealSense also feeds a YOLO
 obstacle detector (scripts/yolo_obstacles.py, run separately) as a backup.

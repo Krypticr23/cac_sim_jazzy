@@ -336,7 +336,7 @@ It stops the motors by itself if the bridge goes quiet for 0.5 s.
 with no encoders and a 300 ms host timeout. `rover_bridge.py` speaks it with
 `protocol:=drive`, which is the launch default (`mcu_protocol:=drive`; `:=cac` for the
 table below). m/s become pwm through `max_wheel_speed` (wheel m/s at pwm 255, default
-0.419 from the sketch's 50 rpm and 0.160 m wheel: measure it) and are capped at
+0.419 from the 50 rpm motors and 0.160 m wheel: measure it) and are capped at
 `pwm_limit` (default 80 of 255). Before trusting it on the ground, check: the sketch's
 FR pins (array PWM 4 / DIR 16, header comment PWM 16 / DIR 4: one is wrong, and if the
 wiring follows the comment FR runs at full speed whenever it goes forward); GPIO 12
@@ -546,13 +546,28 @@ Defaults are from the 2026-11-29 bring-up: level lidar (`lidar_tilt_deg:=0`), IC
 (the team sketch has no encoders), `swap_sides:=true` (the real wiring), `pwm_limit:=80`,
 `profile:=jetson`, database `~/.ros/real_rover.db` (**RTAB-Map deletes it at every start**).
 
+**On the day, the berm position.** CAC gives the berm zone centre relative to the starting
+zone's top-left corner: X m right, Y m **down**, as on the rulebook diagram. Pass it as given:
+`berm:=X,Y`, plus `arena:=L,W` if you measured the arena (default `1,4.25` and `9,5`). Both
+launches take them (`autonomy.launch.py` too, for sim tests; the sim world itself stays 9 x 5).
+The other zones follow from the printed sizes:
+- start zone: 2 x 2 m, top-left;
+- construction zone: 2 x 1.5 m, bottom-left, grown to cover the berm if needed;
+- excavation zone: the last 1.5 m.
+
+The pile look-outs and the berm approach move with them. Check the numbers first with
+`CAC_BERM=X,Y CAC_ARENA=L,W python3 scripts/arena_layout.py`. It refuses a berm outside the
+arena and warns if it is not in the bottom-left corner, which usually means X and Y are swapped.
+
 Before the first run with the wheels on the ground:
 - **Mounts.** `camera_height`, `camera_pitch_deg` and `lidar_height` go into the URDF. The localizer
   rejects every tag fix whose solved camera height is more than 0.12 m off the URDF's, and
-  the sim default is 0.80 m.
+  the sim default is 0.60 m (15 deg down; lidar 0.70 m, top of the rover 0.72 m, for the
+  0.75 m rule).
 - **Tags.** TWO start-zone tags, as at `gen_competition.MARKERS`: ID 0 on the west wall at
   (0.04, 4.00) facing east, and ID 1 on the zone's south edge at (1.00, 3.05) facing north. Both
-  have their top 0.60 m up, on a 0.25 m plate with a 0.184 m black square. ArUco DICT_4X4_50
+  have their plate top 0.45 m up (`tag_top:=` if mounted otherwise; was 0.60 until the
+  camera came down to 0.60 m), on a 0.25 m plate with a 0.184 m black square. ArUco DICT_4X4_50
   is the default; for AprilTag 36h11 pass `tag_family:=apriltag`, to the sim too. Print them
   with `scripts/gen_markers.py [--family apriltag] --ids 0 1`. A tag placed 0.2 m off moves
   the whole arena frame by about that much. Why these two: over 7 runs' ground-truth traces
@@ -577,6 +592,73 @@ STOP with ACKs, RC telemetry, and the 300 ms host timeout.
   steps, and stops cleanly on Ctrl-C.
 
 Not tested: anything with a real sensor, and the mission past ANCHOR (no tags in view).
+
+### Safety monitor (`safety_monitor.py`)
+
+Both launches start it. It watches for what the pose estimate cannot show and publishes
+`/safety/status` (JSON, 5 Hz). It never drives the rover: the mission reacts, and the hard
+stops stay in `rover_bridge.py` (silent `/cmd_vel`, `/estop`, serial drop) and the ESP32 watchdog.
+
+| it reports | how | the mission then |
+|---|---|---|
+| `stuck: slip` | the wheels (`/odom`) moved >= 0.2 m in 2 s, the lidar scans (matched by 2D ICP, ground and rover points dropped) agree on < 35 % of it, twice in a row | Nav2 leg: cancel, back out 0.3 m (reverse stays guarded), plan again. Push into the pile: counts as a stall. Dig approach: stop digging this lane. Berm run-in: back out, try once more |
+| `stuck: stall` | forward/back speed commanded for 3 s, wheels moved < 3 cm | as above |
+| `tilt: warn / stop` | base_link roll/pitch from the IMU orientation (accelerometer only if there is none), 10 Hz: >= 12 / >= 20 deg, held 0.3 s (> 35 deg at once). The raw accelerometer swung 2 <-> 24 deg in 0.1 s on a normal run | `stop`: same as stuck, on forward moves |
+| `map_jumps` | map -> odom moved >= 0.3 m or 10 deg at once (RTAB-Map loop closure) | logged |
+| `anchor_jumps` | arena -> map moved as much (the tags re-anchored) | a Nav2 goal already sent is sent again |
+
+A trip only counts if it started after the move did, and reverse moves ignore trips (they
+are the recovery). With no monitor running, nothing trips and the mission behaves as before.
+On the rover, `/odom` is the bridge's dead reckoning of the commanded speeds (no encoders), so
+"the wheels say" means "we commanded"; that is still the right test for spinning in place.
+
+```bash
+ros2 topic echo --field data /safety/status
+python3 -m pytest -q tests       # the detection logic on synthetic scans, no ROS
+```
+
+### Field tools: preflight, calibration, run log and report
+
+A test day on the real rover, in order:
+
+```bash
+# 1. stack up, mission off
+ros2 launch cac_sim rover_autonomy.launch.py camera_height:=... camera_pitch_deg:=... lidar_height:=...
+# 2. is everything alive? PASS / WARN / FAIL, exit 1 on any FAIL
+python3 scripts/preflight.py
+# 3. calibrate, in this order; each prints the launch argument to change
+python3 scripts/calibrate.py mounts               # parked facing the tags: camera height / pitch
+python3 scripts/calibrate.py direction --yes      # 0.3 m and back: wheel direction, lidar mount, turn sign
+python3 scripts/calibrate.py drive --dist 3 --yes # max_wheel_speed  (--tape: type in a taped distance)
+python3 scripts/calibrate.py spin --yes           # track_scale (skid steer skates on sand over a hard floor)
+# 4. restart with the new arguments, run the mission; every run is logged
+ros2 launch cac_sim rover_autonomy.launch.py ... max_wheel_speed:=... track_scale:=... mission:=true
+# 5. afterwards
+python3 scripts/run_report.py ~/cac_runs/real/<date_time>
+```
+
+- **`preflight.py`** checks:
+  - topic rates;
+  - lidar returns and a clear lens;
+  - camera exposure and valid depth;
+  - IMU gravity and that the rover is parked level;
+  - the bridge (serial, HELLO_ACK, not on RC, not e-stopped);
+  - the TF chain, the tag fix and `/safety/status`;
+  - on a Jetson: power mode, temperature and free disk.
+
+  `--sim` runs the same checks against `autonomy.launch.py`.
+- **`calibrate.py direction`** settles "lidar mounted backwards, or motors reversed?" from
+  data. The camera is the referee: it faces forward, so on a forward command the depth straight
+  ahead must shrink. Face something 1-3 m away. It then compares `/odom_icp` and checks
+  that a left command turns left (gyro).
+- **Every run is logged** (`record:=true` is the default). `~/cac_runs/real/<date_time>/` gets:
+  - `log.jsonl`: the mission, safety, localisation and bridge status, the estimated path, and each tag fix against the fused pose;
+  - a camera frame every second in `frames/` (YOLO data);
+  - `power.csv`, the energy log.
+
+  `run_report.py` turns it into `report.md`: outcome, time per phase, recoveries, safety events,
+  localisation (tag vs fused pose, the error proxy without ground truth) and distance. In the
+  sim, `autonomy.launch.py record:=true` does the same into the run directory.
 
 ---
 
@@ -605,6 +687,9 @@ scripts/
   loader_mission.py          loader primitives (lane holding, pivot-point steering, arm moves)
   spawn_cubes.py             spawns the cube pile to dig
   rover_bridge.py            REAL rover: /cmd_vel <-> motor controller over serial, /odom
+  safety_monitor.py          stuck (wheels vs lidar) / tilt / localisation jumps -> /safety/status
+  preflight.py, calibrate.py  REAL rover field day: health check; direction / speed / turn / mount calibration
+  run_logger.py, run_report.py  per-run log (status, path, tag-vs-estimate, frames, energy) -> report.md
   jetson_setup.sh            REAL rover: one-time Jetson Orin Nano setup (ROS Humble packages, udev, YOLO venv)
   yolo_obstacles.py          YOLO on the RealSense, detections into the map
   yolo_dataset.py            auto-labelled YOLO training images from the simulator

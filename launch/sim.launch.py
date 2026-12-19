@@ -79,7 +79,8 @@ def generate_launch_description():
         Command(['xacro ', xacro_path, ' gate_side:=', LaunchConfiguration('gate_side'),
                  ' gate_stroke:=', LaunchConfiguration('gate_stroke'),
                  ' gate_jambs:=', LaunchConfiguration('gate_jambs'),
-                 ' gate_open_top:=', LaunchConfiguration('gate_open_top')]),
+                 ' gate_open_top:=', LaunchConfiguration('gate_open_top'),
+                 ' arm:=', LaunchConfiguration('arm')]),
         value_type=str)
 
     # gui:=false has to select a different command line, not just a different
@@ -253,6 +254,8 @@ def generate_launch_description():
         DeclareLaunchArgument('gate_stroke', default_value=''),
         DeclareLaunchArgument('gate_jambs', default_value='true'),
         DeclareLaunchArgument('gate_open_top', default_value='152.1'),
+        DeclareLaunchArgument('arm', default_value='true',
+                              description='cac_bot: false = no loader arm or gate (chassis + sensors)'),
         resource_path,
         gazebo_gui,
         gazebo_headless,

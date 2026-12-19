@@ -47,6 +47,21 @@ Visualization Manager:
       Color: 25; 255; 0
       Line Width: 0.03
       Line Style: Billboards
+    - Class: rviz_default_plugins/Path
+      Name: Driven trail (/trail)
+      Enabled: true
+      Topic:
+        Value: /trail
+        Durability Policy: Transient Local
+      Color: 255; 0; 255
+      Line Width: 0.05
+      Line Style: Billboards
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Tags seen (/localization/tag_markers)
+      Enabled: true
+      Topic:
+        Value: /localization/tag_markers
+        Durability Policy: Transient Local
     - Class: rviz_default_plugins/RobotModel
       Name: Rover
       Enabled: true

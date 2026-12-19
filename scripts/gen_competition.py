@@ -59,9 +59,11 @@ FLIP_ROWS = True
 # tag per marker. The starting zone is x 0..2, y 3..5, so its walls are the west
 # (x = 0) and north (y = 5) ones, and the inner-edge plates stand at 1.95 / 3.05,
 # INSIDE the zone, never in the obstacle zone.
+# Placed (and measured on the day) from the start zone's top-left corner, like the
+# berm, so they follow CAC_ARENA's width: 1.00 m and 1.95 m down from the north wall.
 MARKERS = [
-    (0, 0.04, 4.00, 0.0),               # west wall, facing east
-    (1, 1.00, 3.05, math.pi / 2),       # south edge of the start zone, facing in
+    (0, 0.04, A.ARENA_Y - 1.00, 0.0),          # west wall, facing east
+    (1, 1.00, A.ARENA_Y - 1.95, math.pi / 2),  # south edge of the start zone, facing in
 ]
 # TWO tags (2026-12-14, the team's choice; the rulebook allows up to 4). These two
 # because the camera actually sees them: over 7 runs' ground-truth traces (1 Hz),
@@ -76,7 +78,15 @@ if TAG_FAMILY not in ('aruco', 'apriltag'):
 # Plate side and top height above grade. The source model in cac_arena.sdf is
 # 0.40 m square with its top 0.60 m up; 0.40 m breaks the 2027 25 x 25 cm limit.
 MARKER_SIDE = 0.25
-MARKER_TOP = 0.60
+# Plate top above grade, m (CAC_TAG_TOP; launch arg tag_top:=). 0.45 since 2026-12-19,
+# when the camera came down to 0.60 m / 15 deg for the 0.75 m height rule: the plate
+# (0.20..0.45, centre 0.325) then sits on the optical axis 1 m out (axis 0.33 m up)
+# and within ~8 deg of it out to 4 m. At 0.60 its top was level with the lens, 15 deg
+# above the axis, and the close start-zone views clipped it. The rulebook caps the
+# top at 0.60. MEASURE the real mount: the localizer's geometry check uses this.
+MARKER_TOP = float(os.environ.get('CAC_TAG_TOP', '0.45'))
+if not MARKER_SIDE <= MARKER_TOP <= 0.60:
+    raise ValueError(f'CAC_TAG_TOP {MARKER_TOP}: the plate top must be {MARKER_SIDE}..0.60 m above grade')
 
 
 TERRAIN_PNG = os.path.join(PKG, 'models', 'arena_terrain', 'materials', 'textures',

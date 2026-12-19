@@ -34,8 +34,9 @@
   E-stop; see their sections.
 
   Envelope (rulebook 1.5 x 0.75 x 1.0 m stowed, 80 kg): 0.51 m across the
-  wheels, about 0.70 m long stowed with the arm at -1.45, 0.94 m to the
-  lidar top. Inside on every side, unlike the stand-in (0.86 m wide).
+  wheels, about 0.70 m long stowed with the arm at -1.45, 0.72 m to the
+  lidar top (2026-12-19: mast lowered from 0.94 for the 2027 rulebook's
+  0.75 m stowed height). Inside on every side, unlike the stand-in (0.86 m wide).
 
   Sensor-budget rules (one camera, no magnetometer, no GPS, no ultrasonic,
   no bump sensors) are the same as for rover.urdf.xacro; see its header.
@@ -47,8 +48,9 @@
        180 when the real unit is turned so its scan x axis points backwards. -->
   <xacro:arg name="lidar_yaw_deg" default="0"/>
   <!-- Real-rover sensor mounts, measured on the robot (rover_real.launch.py passes
-       them through). Empty = the sim's mast: camera 0.80 m above the ground pitched
-       20 deg down, lidar 0.90 m. Heights are of the sensor's origin above the ground
+       them through). Empty = the sim's mast: camera 0.60 m above the ground pitched
+       15 deg down, lidar 0.70 m (top of the tilted unit ~0.72 m, under the 2027
+       rulebook's 0.75 m; was 0.80 / 20 deg / 0.90 until 2026-12-19). Heights are of the sensor's origin above the ground
        under the wheels; camera_pitch_deg is down-positive. The marker localizer
        rejects fixes whose solved camera height is off the URDF's by more than
        0.12 m, so these must match the real mount. -->
@@ -77,6 +79,13 @@
        so a longer stroke alone gains nothing (0.14 m with the CAD cut-out).
        WHAT-IF ONLY above 152.1: the meshes still draw the CAD wall and gate. -->
   <xacro:arg name="gate_open_top" default="152.1"/>
+  <!-- arm:=false drops the loader arm AND the hopper gate (both moving parts)
+       and their sim controllers: chassis, wheels and sensors only. For the real
+       rover while the arm is being rebuilt (2026-12-19: the real arm no longer
+       matches the CAD; a new URDF is coming), so robot_state_publisher, RViz and
+       the TF tree carry no stale arm. The lugs on the hopper's front face stay. -->
+  <xacro:arg name="arm" default="true"/>
+  <xacro:property name="with_arm" value="${'$(arg arm)'.lower() in ('true', '1')}"/>
   <xacro:property name="gate_side" value="$(arg gate_side)"/>
   <xacro:if value="${gate_side not in ('rear', 'front')}">
     <xacro:ERROR_gate_side_must_be_rear_or_front/>
@@ -350,6 +359,7 @@
   <xacro:property name="cad_piv_y" value="215.689"/>
   <xacro:property name="cad_piv_z" value="40"/>
 
+  <xacro:if value="${with_arm}">
   <joint name="loader_lift_joint" type="revolute">
     <parent link="base_link"/>
     <child link="lift_arm_link"/>
@@ -407,6 +417,7 @@
     <mu2>0.9</mu2>
     <collision><surface><contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
   </gazebo>
+  </xacro:if>
 
   <!-- ================= front gate ("Slider 13") =================
        A 6 mm plate on the outside of the front wall, sliding UP 0..0.13 m. Shut
@@ -442,7 +453,7 @@
        So the CAD needs BOTH: >= 0.14 m of stroke and an opening as wide as
        the hopper (or guides that funnel the load off the side walls). Real
        sand is not cubes, but the margins are thin either way. -->
-  <xacro:unless value="${rear_gate}">
+  <xacro:if value="${with_arm and not rear_gate}">
   <joint name="hopper_gate_joint" type="prismatic">
     <parent link="base_link"/>
     <child link="gate_link"/>
@@ -471,7 +482,7 @@
                      ox="117.012" oy="197.189" oz="82.136"/>
     </xacro:unless>
   </link>
-  </xacro:unless>
+  </xacro:if>
 
   <!-- ================= rear gate (what-if, not the team's design) =================
        gate_side:=rear only. The same slider idea as the CAD's front
@@ -481,7 +492,7 @@
        ~0.14 m a 0.10 m cube on a 29 deg floor needs. The rover backs onto the
        berm and the load runs out behind it, as on the stand-in. These are
        starting numbers for the CAD; set the real ones from it. -->
-  <xacro:if value="${rear_gate}">
+  <xacro:if value="${with_arm and rear_gate}">
   <joint name="hopper_gate_joint" type="prismatic">
     <parent link="base_link"/>
     <child link="gate_link"/>
@@ -502,20 +513,31 @@
   </xacro:if>
 
   <!-- ================= sensor mast (not in the CAD) =================
-       Off the FRONT-RIGHT corner, as on the stand-in, ahead of the front-right
-       wheel and just outside the arm's right plate (plate y -0.178..-0.213,
-       mast -0.220..-0.250). Its bracket runs back to the right pivot lug BELOW
-       the pivot, the one sector the plates never sweep (they cover -30 deg to
-       +108 deg about it). Heights above ground match the stand-in:
-       RealSense 0.80 m, RPLidar 0.90 m. Settle the real mount from the CAD. -->
-  <xacro:property name="mast_x" value="0.255"/>
-  <xacro:property name="mast_y" value="-0.235"/>
-  <xacro:property name="mast_z0" value="-0.06"/>              <!-- base_link z -->
-  <xacro:property name="mast_top" value="${0.94 - base_h}"/>  <!-- base_link z; 0.94 m above ground -->
+       A straight-up extension of the hopper box's FRONT-RIGHT CORNER (2026-12-19,
+       user): a 30 mm post whose outer faces are flush with the box's front face
+       (base_link x 0.1957) and right face (y -0.1776), rising from the box top.
+       Nothing sticks out past the body: the camera lens is ON the front-face
+       plane, centred on the post; the lidar sits on the post top, pulled in so
+       its 76 mm disc is flush with both faces. (Until then the mast stood off the
+       corner, 0.06 m ahead and 0.06 m outboard, with a bracket to the pivot lug.)
+       RealSense 0.60 m (15 deg down), RPLidar 0.70 m, mast top 0.72 m: the
+       2027 rulebook's 0.75 m height with ~3 cm spare. (Until 2026-12-19: 0.80 /
+       0.90 / 0.94, the stand-in's, over the limit.) Settle the real mount from the CAD. -->
+  <xacro:property name="box_front" value="0.1957"/>          <!-- base_link x, CAD y 195.7 -->
+  <xacro:property name="box_right" value="-0.1776"/>         <!-- base_link y, CAD x 177.6 -->
+  <xacro:property name="mast_w" value="0.03"/>
+  <xacro:property name="mast_x" value="${box_front - mast_w/2}"/>
+  <xacro:property name="mast_y" value="${box_right + mast_w/2}"/>
+  <xacro:property name="mast_z0" value="0.24"/>               <!-- base_link z: the box top -->
+  <xacro:property name="lidar_r" value="0.038"/>
   <xacro:property name="cam_pitch_arg" value="$(arg camera_pitch_deg)"/>
-  <xacro:property name="cam_pitch" value="${0.35 if cam_pitch_arg == '' else radians(float(cam_pitch_arg))}"/>
+  <xacro:property name="cam_pitch" value="${radians(15) if cam_pitch_arg == '' else radians(float(cam_pitch_arg))}"/>
   <xacro:property name="cam_h_arg" value="$(arg camera_height)"/>
-  <xacro:property name="cam_z" value="${mast_top - 0.14 if cam_h_arg == '' else float(cam_h_arg) - base_h}"/>
+  <xacro:property name="cam_z" value="${0.60 - base_h if cam_h_arg == '' else float(cam_h_arg) - base_h}"/>
+  <xacro:property name="lidar_h_arg" value="$(arg lidar_height)"/>
+  <xacro:property name="lidar_z" value="${(0.70 if lidar_h_arg == '' else float(lidar_h_arg)) - base_h}"/>   <!-- base_link z -->
+  <!-- the post ends under the lidar body (origin - 0.035) -->
+  <xacro:property name="mast_top" value="${lidar_z - 0.035}"/>
 
   <link name="mast_link">
     <inertial>
@@ -525,17 +547,11 @@
     </inertial>
     <collision>
       <origin xyz="0 0 ${(mast_z0 + mast_top)/2}"/>
-      <geometry><box size="0.03 0.03 ${mast_top - mast_z0}"/></geometry>
+      <geometry><box size="${mast_w} ${mast_w} ${mast_top - mast_z0}"/></geometry>
     </collision>
     <visual>
       <origin xyz="0 0 ${(mast_z0 + mast_top)/2}"/>
-      <geometry><box size="0.03 0.03 ${mast_top - mast_z0}"/></geometry>
-      <material name="extrusion"/>
-    </visual>
-    <!-- bracket to the bottom of the right pivot lug (0.225, -0.168, 0.005) -->
-    <visual>
-      <origin xyz="-0.015 0.0335 0.005" rpy="0 0 1.99"/>
-      <geometry><box size="0.073 0.02 0.02"/></geometry>
+      <geometry><box size="${mast_w} ${mast_w} ${mast_top - mast_z0}"/></geometry>
       <material name="extrusion"/>
     </visual>
   </link>
@@ -551,6 +567,8 @@
       <inertia ixx="1e-4" ixy="0" ixz="0" iyy="1e-4" iyz="0" izz="1e-4"/>
     </inertial>
     <visual name="camera_visual">
+      <!-- body BEHIND the lens: its front face is the box-front plane -->
+      <origin xyz="-0.015 0 0"/>
       <geometry><box size="0.03 0.13 0.03"/></geometry>
       <material name="sensor_yellow"/>
     </visual>
@@ -558,7 +576,8 @@
   <joint name="camera_joint" type="fixed">
     <parent link="mast_link"/>
     <child link="camera_link"/>
-    <origin xyz="0.03 0 ${cam_z}" rpy="0 ${cam_pitch} 0"/>
+    <!-- lens on the box-front plane, centred on the post -->
+    <origin xyz="${mast_w/2} 0 ${cam_z}" rpy="0 ${cam_pitch} 0"/>
   </joint>
 
   <link name="camera_optical_frame"/>
@@ -568,8 +587,6 @@
     <origin xyz="0 0 0" rpy="-1.5708 0 -1.5708"/>
   </joint>
 
-  <xacro:property name="lidar_h_arg" value="$(arg lidar_height)"/>
-  <xacro:property name="lidar_z" value="${(0.90 if lidar_h_arg == '' else float(lidar_h_arg)) - base_h}"/>   <!-- base_link z -->
   <xacro:property name="lidar_tilt" value="${radians(float($(arg lidar_tilt_deg)))}"/>
   <xacro:property name="lidar_yaw" value="${radians(float($(arg lidar_yaw_deg)))}"/>
   <link name="lidar_link">
@@ -586,7 +603,8 @@
   <joint name="lidar_joint" type="fixed">
     <parent link="mast_link"/>
     <child link="lidar_link"/>
-    <origin xyz="0.03 0 ${lidar_z}" rpy="0 ${lidar_tilt} ${lidar_yaw}"/>
+    <!-- disc flush with the box's front and right faces; the post top is under it -->
+    <origin xyz="${mast_w/2 - lidar_r} ${lidar_r - mast_w/2} ${lidar_z}" rpy="0 ${lidar_tilt} ${lidar_yaw}"/>
   </joint>
 
   <link name="imu_link">
@@ -729,6 +747,7 @@
       <update_rate>50</update_rate>
     </plugin>
 
+    <xacro:if value="${with_arm}">
     <!-- Lift. Arm + bucket ~3 kg at ~0.25 m plus a few cubes: ~10-20 N m to
          hold, about a tenth of the stand-in's, and the arm's inertia about the
          pivot is ~0.2 kg m2 against ~2.3, so the gains are scaled down with it
@@ -761,6 +780,7 @@
       <cmd_max>100</cmd_max>
       <cmd_min>-100</cmd_min>
     </plugin>
+    </xacro:if>
 
     <!-- Ground truth pose, EVALUATION ONLY (see rover.urdf.xacro). -->
     <plugin filename="gz-sim-pose-publisher-system"

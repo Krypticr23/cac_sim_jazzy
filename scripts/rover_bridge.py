@@ -83,8 +83,8 @@ class RoverBridge(Node):
         self.odom_frame = p('odom_frame', 'odom').value
         self.base_frame = p('base_frame', 'base_footprint').value
         self.protocol = p('protocol', 'cac').value             # 'cac' or 'drive'
-        # drive protocol only: wheel speed at pwm 255 (team sketch: 50 rpm, 0.160 m
-        # wheel -> 0.42 m/s; MEASURE it) and a pwm cap for bench testing
+        # drive protocol only: wheel speed at pwm 255 (50 rpm motors, user 2026-12-14; 0.160 m
+        # wheel -> 0.42 m/s no-load; MEASURE it) and a pwm cap for bench testing
         self.max_ws = p('max_wheel_speed', 50 / 60 * math.pi * 0.160).value
         self.pwm_limit = int(p('pwm_limit', 80).value)
         if self.protocol not in ('cac', 'drive'):

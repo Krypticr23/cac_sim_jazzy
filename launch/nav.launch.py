@@ -68,7 +68,8 @@ MODEL_OVERRIDES = {
 }
 
 
-def resolved_params(src, use_sim_time, profile, model='rover', odom_topic='/odometry/filtered'):
+def resolved_params(src, use_sim_time, profile, model='rover', odom_topic='/odometry/filtered',
+                    yolo=False):
     """The yaml with use_sim_time in every node and the profile applied. One file
     for the container AND the components: the costmaps are child nodes of
     controller_server / planner_server and only see the container's params file."""
@@ -91,6 +92,13 @@ def resolved_params(src, use_sim_time, profile, model='rover', odom_topic='/odom
             elif isinstance(v, dict):
                 walk(v)
     walk(doc)
+    if not yolo:
+        # yolo_layer is a STATIC layer on /yolo/grid: with no detector running it never
+        # gets a map, the global costmap never counts as current, and the planner
+        # refuses every goal ("Costmap timed out waiting for update"; 2026-12-19,
+        # drive-only sim run). So it is only in the costmap when YOLO runs.
+        gp = doc['global_costmap']['global_costmap']['ros__parameters']
+        gp['plugins'] = [p for p in gp['plugins'] if p != 'yolo_layer']
     overrides = (PC_OVERRIDES if profile == 'pc' else []) + MODEL_OVERRIDES[model]
     if overrides:
         for path, key, val in overrides:
@@ -118,7 +126,7 @@ def launch_setup(context):
     if a['model'] not in MODEL_OVERRIDES:
         raise RuntimeError(f"model must be one of {sorted(MODEL_OVERRIDES)}, not '{a['model']}'")
     params = resolved_params(os.path.join(share, 'config', 'nav2_rover.yaml'), sim_time, profile,
-                             a['model'], a['odom_topic'])
+                             a['model'], a['odom_topic'], a['yolo'].lower() == 'true')
     sim = {'use_sim_time': sim_time}
     bts = os.path.join(share, 'config', 'behavior_trees')
 
@@ -195,5 +203,8 @@ def generate_launch_description():
         arg('cmd_vel_topic', default_value='/cmd_vel'),
         arg('odom_topic', default_value='/odometry/filtered',
             description='/odom_icp or /odom_visual with rtabmap odom_source:=icp|visual'),
+        arg('yolo', default_value='false',
+            description='true: the global costmap takes /yolo/grid (the cac_yolo detector must run, '
+                        'or the planner refuses every goal)'),
         OpaqueFunction(function=launch_setup),
     ])

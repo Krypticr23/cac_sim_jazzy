@@ -47,7 +47,7 @@ controller_server:
     FollowPath:
       plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
       desired_linear_vel: 0.28         # was 0.20; 2026-12-14 for two cycles in 600 s. The
-                                       # real drive: ~0.42 m/s at pwm 255, rover_bridge caps 0.30
+                                       # real drive: ~0.42 m/s at pwm 255 (50 rpm, 0.16 m wheel), rover_bridge caps 0.30
       lookahead_dist: 0.6
       min_lookahead_dist: 0.4
       max_lookahead_dist: 0.9
@@ -235,17 +235,20 @@ global_costmap:
         map_topic: /map                # RTAB-Map's grid: depth + tilted lidar
         map_subscribe_transient_local: true
       yolo_layer:
-        plugin: "nav2_costmap_2d::ObstacleLayer"
+        # YOLO's confirmed boulders/craters/markers as a grid (cac_yolo
+        # ros/yolo_detector.py, /yolo/grid, 0 free / 100 occupied). A static
+        # layer takes each grid WHOLE, so an object the tracker forgets (a false
+        # boulder looked at again) leaves the planner too; a marking-only
+        # obstacle layer kept every mark forever. use_maximum: it only adds to
+        # what the layers below say; no unknown cells, so it never hides them.
+        plugin: "nav2_costmap_2d::StaticLayer"
         enabled: true
-        observation_sources: yolo
-        yolo:
-          topic: /yolo/obstacles
-          data_type: "PointCloud2"
-          marking: true
-          clearing: false
-          obstacle_max_range: 50.0
-          min_obstacle_height: -1.0
-          max_obstacle_height: 2.0
+        map_topic: /yolo/grid
+        map_subscribe_transient_local: true
+        subscribe_to_updates: false
+        use_maximum: true
+        track_unknown_space: false
+        transform_tolerance: 0.5
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         # > the 0.50 m inscribed radius (0.94 m wide + padding), steep so gaps stay usable

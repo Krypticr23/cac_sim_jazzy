@@ -25,6 +25,7 @@ What runs
   marker_localizer.py    arena -> map from the start-zone ArUco tags (the RealSense colour)
   crater_detector.py     /crater/points from /nav/rgb_cloud
   arena_keepout.py       the wall band as obstacles, arena frame
+  safety_monitor.py      stuck / tilt / localisation jumps -> /safety/status
   autonomous_mission.py  mission:=true only; --real --drive-only (see its docstring)
 
 Defaults are the 2026-11-29 bring-up's: LEVEL lidar (lidar_tilt_deg 0, depth +
@@ -36,7 +37,7 @@ Before the first mission run (README "Real rover: autonomy"):
     localizer rejects every fix if the camera height is 0.12 m off the URDF's;
   * TWO tags, IDs 0 and 1, at gen_competition.MARKERS: 0 on the start zone's west
     wall (0.04, 4.00) facing east, 1 on its south edge (1.00, 3.05) facing north,
-    top 0.60 m up, 0.25 m plate (0.184 m black square). ArUco DICT_4X4_50 by
+    plate TOP 0.45 m above the floor (tag_top:=, measure it), 0.25 m plate (0.184 m black square). ArUco DICT_4X4_50 by
     default; tag_family:=apriltag for tag36h11. Print them with
     scripts/gen_markers.py [--family apriltag] --ids 0 1, or the anchor is wrong
     by however far they are off;
@@ -45,20 +46,22 @@ Before the first mission run (README "Real rover: autonomy"):
 """
 
 import os
+import sys
+import time
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
-                            OpaqueFunction, TimerAction)
+                            OpaqueFunction, SetEnvironmentVariable, TimerAction)
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 
 CAM = '/camera/camera'      # realsense2_camera 4.5x, as rover_real.launch.py
 
 # rover_real.launch.py arguments this file passes through unchanged
 PASS = ('lidar_port', 'lidar_baud', 'mcu_port', 'swap_sides', 'invert_left', 'invert_right',
-        'pwm_limit', 'max_wheel_speed', 'lidar_yaw_deg', 'lidar_tilt_deg', 'camera_height',
+        'pwm_limit', 'max_wheel_speed', 'track_scale', 'lidar_yaw_deg', 'lidar_tilt_deg', 'camera_height',
         'camera_pitch_deg', 'lidar_height', 'odom_source', 'profile', 'database_path',
-        'lidar_range_max', 'rviz', 'yolo', 'power_log')
+        'lidar_range_max', 'rviz', 'yolo', 'yolo_weights', 'yolo_rate', 'power_log', 'arm')
 
 
 def launch_setup(context):
@@ -66,11 +69,27 @@ def launch_setup(context):
     scripts = os.path.join(share, 'scripts')
     a = context.launch_configurations
     py = 'python3'
+    # the berm and arena size given on the day, for every node that reads arena_layout
+    os.environ['CAC_BERM'], os.environ['CAC_ARENA'] = a['berm'], a['arena']
+    os.environ['CAC_TAG_TOP'] = a['tag_top']
+    sys.path.insert(0, scripts)
+    import arena_layout as A        # noqa: E402  (fails loudly on a bad berm:=)
+    print(A.describe(), flush=True)
+    # one folder per run: log, report, camera frames, energy CSV (run_logger.py, run_report.py)
+    run_dir = os.path.expanduser(a['run_dir'] or time.strftime('~/cac_runs/real/%Y-%m-%d_%H%M%S'))
+    record = a['record'].lower() == 'true'
+    if record:
+        os.makedirs(run_dir, exist_ok=True)
+        print(f'run folder: {run_dir}  (afterwards: python3 scripts/run_report.py {run_dir})', flush=True)
     out = [
+        SetEnvironmentVariable('CAC_BERM', a['berm']),
+        SetEnvironmentVariable('CAC_ARENA', a['arena']),
+        SetEnvironmentVariable('CAC_TAG_TOP', a['tag_top']),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(share, 'launch', 'rover_real.launch.py')),
             launch_arguments={'model': 'cac_bot', 'mapping': 'rtabmap', 'nav': 'true',
                               'encoders': 'false', 'mcu_protocol': 'drive',
+                              'power_out': os.path.join(run_dir, 'power.csv') if record else '',
                               **{k: a[k] for k in PASS}}.items()),
         ExecuteProcess(cmd=[py, os.path.join(scripts, 'marker_localizer.py'), '--ros-args',
                             '-p', f'image_topic:={CAM}/color/image_raw',
@@ -80,12 +99,26 @@ def launch_setup(context):
                        name='marker_localizer', output='screen'),
         ExecuteProcess(cmd=[py, os.path.join(scripts, 'crater_detector.py')],
                        name='crater_detector', output='screen'),
+        # stuck (wheels vs lidar), tilt (IMU), localisation jumps -> /safety/status
+        ExecuteProcess(cmd=[py, os.path.join(scripts, 'safety_monitor.py'), '--ros-args',
+                            '-p', 'imu_topic:=/imu/data'],
+                       name='safety_monitor', output='screen'),
         ExecuteProcess(cmd=[py, os.path.join(scripts, 'arena_keepout.py')],
                        name='arena_keepout', output='screen'),
+        # the line driven, map frame, for RViz on a laptop (/trail)
+        ExecuteProcess(cmd=[py, os.path.join(scripts, 'trail_publisher.py')],
+                       name='trail_publisher', output='screen'),
     ]
+    if record:
+        out.append(ExecuteProcess(cmd=[py, os.path.join(scripts, 'run_logger.py'), '--ros-args',
+                                       '-p', f'run_dir:={run_dir}',
+                                       '-p', f'image_topic:={CAM}/color/image_raw',
+                                       '-p', f'frame_every:={a["frame_every"]}'],
+                                  name='run_logger', output='screen'))
     if a['mission'].lower() == 'true':
         cmd = [py, os.path.join(scripts, 'autonomous_mission.py'), '--real', '--drive-only',
-               '--cycles', a['cycles'], '--scoops', '1', '--time-limit', a['time_limit']]
+               '--cycles', a['cycles'], '--scoops', '1', '--time-limit', a['time_limit'],
+               '--nose', a['nose'], '--face-gap', a['face_gap'], '--berm-gap', a['berm_gap']]
         if a['pile']:
             cmd += ['--pile', a['pile']]
         out.append(TimerAction(period=float(a['mission_delay']), actions=[
@@ -103,27 +136,48 @@ def generate_launch_description():
         arg('invert_left', default_value='false'),
         arg('invert_right', default_value='false'),
         arg('pwm_limit', default_value='80', description='max |pwm| of 255; keep it low at first'),
-        arg('max_wheel_speed', default_value='0.419', description='wheel m/s at pwm 255: measure it'),
+        arg('max_wheel_speed', default_value='0.419', description='wheel m/s at pwm 255: calibrate.py drive'),
+        arg('track_scale', default_value='1.0', description='effective / wheel track: calibrate.py spin'),
         arg('lidar_tilt_deg', default_value='0', description='the real lidar is level'),
         arg('lidar_yaw_deg', default_value='0',
             description='180 if forward driving shows as backward ICP odometry'),
-        arg('camera_height', default_value='', description='m above ground; MEASURE (empty = sim 0.80)'),
-        arg('camera_pitch_deg', default_value='', description='deg down; MEASURE (empty = sim 20)'),
-        arg('lidar_height', default_value='', description='m above ground; MEASURE (empty = sim 0.90)'),
+        arg('camera_height', default_value='', description='m above ground; MEASURE (empty = sim 0.60)'),
+        arg('camera_pitch_deg', default_value='', description='deg down; MEASURE (empty = sim 15)'),
+        arg('lidar_height', default_value='', description='m above ground; MEASURE (empty = sim 0.70)'),
         arg('odom_source', default_value='icp', description='icp, wheel or visual'),
         arg('profile', default_value='jetson'),
         arg('database_path', default_value='~/.ros/real_rover.db',
             description='RTAB-Map DELETES this at start: never point it at a map you keep'),
         arg('lidar_range_max', default_value='0.0'),
         arg('rviz', default_value='false', description='run RViz on a laptop instead'),
-        arg('yolo', default_value='false'),
+        arg('yolo', default_value='false',
+            description='cac_yolo detector: boulders/craters/markers into both Nav2 costmaps'),
+        arg('yolo_weights', default_value='', description='empty = cac_yolo26n_v2.pt; on the Jetson export a .engine'),
+        arg('yolo_rate', default_value='8', description='max YOLO frames/s'),
         arg('power_log', default_value='auto', description='energy log (tegrastats) on a Jetson'),
         arg('mission', default_value='false', description='true: autonomous_mission.py --real --drive-only'),
+        arg('record', default_value='true', description='run_logger.py: log + camera frames for run_report.py'),
+        arg('run_dir', default_value='', description='default ~/cac_runs/real/<date_time>'),
+        arg('frame_every', default_value='1.0', description='s between saved camera frames, 0 = none'),
         arg('mission_delay', default_value='30.0', description='s; RTAB-Map and Nav2 up first'),
         arg('pile', default_value='', description='X,Y: skip the pile search (face x, lane y, arena m)'),
         arg('cycles', default_value='1'),
+        arg('arm', default_value='false',
+            description='URDF arm and gate; false until the rebuilt arm has its URDF'),
+        arg('nose', default_value='0.24',
+            description='m, base_footprint to the FRONT-most point of the chassis (tape-measure it '
+                        'with the arm as it is now): every drive-only stop is placed by it'),
+        arg('face_gap', default_value='0.30', description='m, nose to the pile face at the dig stop'),
+        arg('berm_gap', default_value='0.10',
+            description='m, nose short of the berm target\'s near (east) edge at the unload stop'),
+        arg('tag_top', default_value='0.45',
+            description='m, the MEASURED height of each tag plate\'s top above the arena floor (<= 0.60)'),
         arg('tag_family', default_value='aruco',
             description='aruco (DICT_4X4_50) or apriltag (tag36h11); print tags 0 and 1, see README'),
         arg('time_limit', default_value='600'),
+        arg('berm', default_value='1,4.25',
+            description='X,Y m: berm target centre as CAC gives it, X right and Y DOWN from the '
+                        'start zone top-left corner'),
+        arg('arena', default_value='9,5', description='L,W m: the measured arena length and width'),
         OpaqueFunction(function=launch_setup),
     ])

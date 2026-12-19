@@ -13,7 +13,7 @@ Nano"); runs the same on a laptop.
     # the competition setup, the one the sim runs: RealSense + 17 deg tilted
     # lidar into RTAB-Map, wheel+gyro EKF, YOLO backup, Jetson-sized settings
     ros2 launch cac_sim rover_real.launch.py mapping:=rtabmap yolo:=true \\
-        yolo_weights:=$HOME/cac_ws/yolo_models/best.engine
+        yolo_weights:=$HOME/cac_yolo/models/cac_yolo26n_v2.engine
 
     # second terminal, to drive (keyboard; i/j/l/, and k to stop):
     ros2 run teleop_twist_keyboard teleop_twist_keyboard
@@ -31,7 +31,9 @@ Starts
                          topics, lidar_input scan and profile (default jetson)
   realsense:=true        realsense2_camera, 640x480 @ 15 Hz colour + aligned depth + IMU
                          (default: true with rtabmap, false with slam_toolbox)
-  yolo:=true             scripts/yolo_obstacles.py --real, in yolo_python (a venv)
+  yolo:=true             the cac_yolo detector (yolo_detector, default ~/cac_yolo/ros/yolo_detector.py)
+                         --real, in yolo_python (a venv): confirmed boulders/craters/markers
+                         -> /yolo/obstacles (local costmap) + /yolo/grid (global costmap)
   nav:=true              launch/nav.launch.py: Nav2 + STVL local costmap on the RealSense
                          (needs mapping:=rtabmap); goals with scripts/nav_goal.py --real
   rviz:=true             rviz2, config/rover_real.rviz (leave it off on the Jetson itself;
@@ -149,6 +151,7 @@ def launch_setup(context):
                           'protocol': a['mcu_protocol'],
                           'pwm_limit': int(a['pwm_limit']),
                           'max_wheel_speed': float(a['max_wheel_speed']),
+                          'track_scale': float(a['track_scale']),
                           'swap_sides': on('swap_sides'),
                           'invert_left': on('invert_left'),
                           'invert_right': on('invert_right'),
@@ -219,19 +222,26 @@ def launch_setup(context):
             'rgb_topic': CAM + '/color/image_raw',
             'odom_topic': {'wheel': '/odometry/filtered', 'icp': '/odom_icp',
                            'visual': '/odom_visual'}[a['odom_source']],
+            'yolo': 'true' if on('yolo') else 'false',
         }))
 
     if on('yolo'):
-        cmd = [os.path.expanduser(a['yolo_python']), os.path.join(share, 'scripts', 'yolo_obstacles.py'),
-               '--real', '--weights', os.path.expanduser(a['yolo_weights']),
+        det = os.path.expanduser(a['yolo_detector'])
+        if not os.path.isfile(det):
+            raise RuntimeError(f'yolo:=true: no detector at {det} (clone cac_yolo there or pass yolo_detector:=)')
+        cmd = [os.path.expanduser(a['yolo_python']), det, '--real',
                '--conf', a['yolo_conf'], '--max-rate', a['yolo_rate']]
-        out.append(ExecuteProcess(cmd=cmd, name='yolo_obstacles', output='screen'))
+        if a['yolo_weights']:
+            cmd += ['--weights', os.path.expanduser(a['yolo_weights'])]
+        out.append(ExecuteProcess(cmd=cmd, name='yolo_detector', output='screen'))
 
     # onboard energy log (rulebook), tegrastats -> CSV + Wh; auto = on when tegrastats exists
     import shutil
     if a['power_log'] == 'true' or (a['power_log'] == 'auto' and shutil.which('tegrastats')):
-        out.append(ExecuteProcess(cmd=['python3', os.path.join(share, 'scripts', 'jetson_power_log.py')],
-                                  name='jetson_power_log', output='screen'))
+        cmd = ['python3', os.path.join(share, 'scripts', 'jetson_power_log.py')]
+        if a.get('power_out'):
+            cmd += ['--out', a['power_out']]
+        out.append(ExecuteProcess(cmd=cmd, name='jetson_power_log', output='screen'))
 
     if on('rviz'):
         out.append(Node(package='rviz2', executable='rviz2', output='screen',
@@ -243,7 +253,7 @@ def launch_setup(context):
 # Wheel radius and track (wheel centre to centre), m, per urdf/<model>.urdf.xacro;
 # rover_bridge.py turns /cmd_vel into wheel speeds and ticks into odometry with them.
 # measured sensor mounts, urdf/cac_bot.urdf.xacro (empty = the sim's mast)
-MOUNT_ARGS = ('camera_height', 'camera_pitch_deg', 'lidar_height')
+MOUNT_ARGS = ('camera_height', 'camera_pitch_deg', 'lidar_height', 'arm')
 
 DRIVE = {
     'rover': (0.16, 0.74),
@@ -269,15 +279,20 @@ def generate_launch_description():
         arg('pwm_limit', default_value='80', description='mcu_protocol:=drive: max |pwm| sent, of 255'),
         arg('max_wheel_speed', default_value='0.419',
             description='mcu_protocol:=drive: wheel m/s at pwm 255 (50 rpm x 0.160 m wheel; measure it)'),
+        arg('track_scale', default_value='1.0',
+            description='effective skid-steer track / wheel track; calibrate.py spin measures it'),
         arg('encoders', default_value='true', description='false: odometry dead-reckoned from commands'),
         arg('mapping', default_value='slam_toolbox', description='slam_toolbox, rtabmap or none'),
         arg('lidar_yaw_deg', default_value='0',
             description='lidar yaw on the mast; 180 if forward driving shows up as backward ICP odometry'),
         arg('lidar_tilt_deg', default_value='',
             description='lidar pitch, deg down; empty = 0 for slam_toolbox, 17 for rtabmap'),
-        arg('camera_height', default_value='', description='cac_bot: camera above ground, m (empty: sim 0.80)'),
-        arg('camera_pitch_deg', default_value='', description='cac_bot: camera pitch, deg down (empty: sim 20)'),
-        arg('lidar_height', default_value='', description='cac_bot: lidar above ground, m (empty: sim 0.90)'),
+        arg('camera_height', default_value='', description='cac_bot: camera above ground, m (empty: sim 0.60)'),
+        arg('camera_pitch_deg', default_value='', description='cac_bot: camera pitch, deg down (empty: sim 15)'),
+        arg('lidar_height', default_value='', description='cac_bot: lidar above ground, m (empty: sim 0.70)'),
+        arg('arm', default_value='false',
+            description='cac_bot: true = the CAD loader arm and gate in the URDF; false = chassis '
+                        'and sensors only (the real arm is being rebuilt; nothing drives it yet)'),
         arg('realsense', default_value='', description='empty = on with rtabmap, off otherwise'),
         arg('profile', default_value='jetson', description="RTAB-Map settings: 'jetson' or 'pc'"),
         arg('lidar_range_max', default_value='0.0', description='RTAB-Map lidar range cap, m; the wall rule'),
@@ -288,10 +303,14 @@ def generate_launch_description():
         arg('yolo', default_value='false'),
         arg('yolo_python', default_value='~/cac_ws/yolo_venv/bin/python',
             description='python with ultralytics (and ROS via --system-site-packages)'),
-        arg('yolo_weights', default_value='~/cac_ws/yolo_models/best.engine',
-            description='.engine (TensorRT, exported on the Jetson) or .pt'),
+        arg('yolo_detector', default_value='~/cac_yolo/ros/yolo_detector.py',
+            description='the cac_yolo detector node (publishes /yolo/obstacles + /yolo/grid for Nav2)'),
+        arg('yolo_weights', default_value='',
+            description='.engine (TensorRT, exported on the Jetson; much faster there) or .pt; '
+                        'empty = the detector default, cac_yolo models/cac_yolo26n_v2.pt'),
         arg('yolo_conf', default_value='0.35'),
         arg('yolo_rate', default_value='8', description='max YOLO frames/s'),
+        arg('power_out', default_value='', description='energy CSV path (default ~/cac_runs/power_<time>.csv)'),
         arg('power_log', default_value='auto',
             description='auto (on a Jetson) | true | false: scripts/jetson_power_log.py -> ~/cac_runs/power_*.csv'),
         arg('rviz', default_value='false'),

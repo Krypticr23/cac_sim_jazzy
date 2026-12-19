@@ -37,7 +37,27 @@ zones are about 2.3 / 3.6 / 3.1 m along x (start / obstacle / excavation),
 the construction zone about 2.7 x 1.7 m, while the labels say 2 / 5.5 / 1.5
 and 2 x 1.5, and the labels sum to the 9 m arena. As in the 2026 schematic,
 the print wins here; if the organisers say otherwise, change EXCAVATION_X0
-and everything follows. The schematic obstacles below were read off the
+and everything follows.
+
+ON THE DAY (CAC management, 2026-12-14: "we'll give the coordinates of the berm
+construction zone relative to the corner of the starting zone; estimate the
+rest from the arena dimensions"). Two environment variables, both optional,
+read once at import, so every node agrees (the launch files set them from
+their berm:= and arena:= arguments):
+
+    CAC_BERM="X,Y"    berm target centre in the RULEBOOK's convention: X m
+                      right and Y m DOWN from the starting zone's top-left
+                      corner. Default 1,4.25 (the diagram).
+    CAC_ARENA="L,W"   the measured arena length (along the long axis) and
+                      width. Default 9,5. Moves the far zones, the walls'
+                      keep-out band and the start zone's top edge.
+
+Everything else is derived from the printed sizes, anchored where the
+diagram anchors it: start zone 2 x 2 m in the top-left corner, construction
+zone 2 x 1.5 m in the bottom-left, excavation zone the last 1.5 m. If the
+berm target given on the day does not sit inside that construction zone, the
+zone is grown to cover it (with a warning): the given coordinate wins over a
+guessed zone. `python3 scripts/arena_layout.py` prints the result. The schematic obstacles below were read off the
 drawing and stretched zone by zone onto the printed widths, so they keep
 their place relative to the zone they are drawn in.
 
@@ -48,21 +68,60 @@ SCHEMATIC_* below is one representative layout, and gen_competition.py
 """
 
 import math
+import os
+import sys
 
-ARENA_X, ARENA_Y = 9.0, 5.0
-WORLD_OFFSET = (-ARENA_X / 2, -ARENA_Y / 2)
-EXCAVATION_X0 = 7.5                      # printed "1.5m" excavation strip
 
-# (xmin, xmax, ymin, ymax), arena m
-START = (0.0, 2.0, 3.0, 5.0)
-CONSTRUCTION = (0.0, 2.0, 0.0, 1.5)
-OBSTACLE = (0.0, EXCAVATION_X0, 0.0, 5.0)   # minus START and CONSTRUCTION
-EXCAVATION = (EXCAVATION_X0, 9.0, 0.0, 5.0)
-BERM_CENTRE = (1.0, ARENA_Y - 4.25)
+def _pair(name, default):
+    v = os.environ.get(name, '').strip()
+    if not v:
+        return default
+    try:
+        a, b = (float(t) for t in v.replace(' ', '').split(','))
+    except ValueError:
+        raise ValueError(f'{name} must be "a,b" in metres, not {v!r}') from None
+    return a, b
+
+
+# the sim worlds are built 9 x 5 and centred on the origin, whatever CAC_ARENA says
+WORLD_OFFSET = (-9.0 / 2, -5.0 / 2)
+ARENA_X, ARENA_Y = _pair('CAC_ARENA', (9.0, 5.0))
+if not (6.0 <= ARENA_X <= 12.0 and 3.5 <= ARENA_Y <= 7.0):
+    raise ValueError(f'CAC_ARENA {ARENA_X} x {ARENA_Y} m is not a plausible arena (9 x 5 nominal)')
+
+START_SIZE = (2.0, 2.0)                  # printed "2 m", top-left
+CONSTRUCTION_SIZE = (2.0, 1.5)           # printed "2m" x "1.5 m", bottom-left
+EXCAVATION_DEPTH = 1.5                   # printed "1.5m", the far end
+EXCAVATION_X0 = ARENA_X - EXCAVATION_DEPTH
+
+# the berm target, given relative to the starting zone's top-left corner
+# (arena (0, ARENA_Y)): X right, Y down
+BERM_RULEBOOK = _pair('CAC_BERM', (1.0, 4.25))
+BERM_CENTRE = (BERM_RULEBOOK[0], ARENA_Y - BERM_RULEBOOK[1])
 BERM_SIZE = (1.25, 0.9)                  # the target box; "berm volume outside
                                          # the target area will not be counted"
 BERM_TARGET = (BERM_CENTRE[0] - BERM_SIZE[0] / 2, BERM_CENTRE[0] + BERM_SIZE[0] / 2,
                BERM_CENTRE[1] - BERM_SIZE[1] / 2, BERM_CENTRE[1] + BERM_SIZE[1] / 2)
+if not (0 < BERM_CENTRE[0] < ARENA_X and 0 < BERM_CENTRE[1] < ARENA_Y):
+    raise ValueError(f'CAC_BERM {BERM_RULEBOOK} puts the berm at arena {BERM_CENTRE}, outside '
+                     f'the {ARENA_X} x {ARENA_Y} m arena: X is right, Y is DOWN from the '
+                     'starting zone\'s top-left corner')
+
+# (xmin, xmax, ymin, ymax), arena m
+START = (0.0, START_SIZE[0], ARENA_Y - START_SIZE[1], ARENA_Y)
+CONSTRUCTION = (0.0, CONSTRUCTION_SIZE[0], 0.0, CONSTRUCTION_SIZE[1])
+_grown = (min(CONSTRUCTION[0], BERM_TARGET[0]), max(CONSTRUCTION[1], BERM_TARGET[1]),
+          min(CONSTRUCTION[2], BERM_TARGET[2]), max(CONSTRUCTION[3], BERM_TARGET[3]))
+if _grown != CONSTRUCTION:
+    print(f'arena_layout: berm target {BERM_TARGET} is not inside the guessed construction '
+          f'zone {CONSTRUCTION}; growing the zone to {_grown}', file=sys.stderr)
+    CONSTRUCTION = tuple(max(0.0, v) if i % 2 == 0 else v for i, v in enumerate(_grown))
+if CONSTRUCTION[3] > START[2] - 0.5 or BERM_TARGET[1] > EXCAVATION_X0:
+    print('arena_layout: WARNING the berm target is not in the bottom-left corner the '
+          'diagram shows; the carry route (west along the berm strip) assumes it is. '
+          'Check the berm coordinates and their convention.', file=sys.stderr)
+OBSTACLE = (0.0, EXCAVATION_X0, 0.0, ARENA_Y)   # minus START and CONSTRUCTION
+EXCAVATION = (EXCAVATION_X0, ARENA_X, 0.0, ARENA_Y)
 # The green oval inside the target has no printed size; this is the 2026
 # berm/target ratio applied to the new target, for the painted outline only.
 BERM_NOMINAL = (1.05, 0.70)
@@ -146,3 +205,21 @@ def random_layout(seed, n_boulders=5, n_craters=3):
     exc_b = [b for b in SCHEMATIC_BOULDERS if b[0] > OBSTACLE[1]]
     exc_c = [c for c in SCHEMATIC_CRATERS if c[0] > OBSTACLE[1]]
     return craters + exc_c, boulders + exc_b
+
+
+def describe():
+    """The layout in both conventions, for a check before a run."""
+    rows = [f'arena            {ARENA_X:.2f} x {ARENA_Y:.2f} m   (arena frame: origin SW corner, '
+            'x east along the length, y north)',
+            f'berm (rulebook)  X {BERM_RULEBOOK[0]:.2f} right, Y {BERM_RULEBOOK[1]:.2f} down '
+            'from the start zone top-left corner',
+            f'berm centre      arena ({BERM_CENTRE[0]:.2f}, {BERM_CENTRE[1]:.2f})   '
+            f'world ({to_world(*BERM_CENTRE)[0]:.2f}, {to_world(*BERM_CENTRE)[1]:.2f})']
+    for name, b in (('berm target', BERM_TARGET), ('start', START), ('construction', CONSTRUCTION),
+                    ('obstacle', OBSTACLE), ('excavation', EXCAVATION)):
+        rows.append(f'{name:<16} x {b[0]:5.2f} .. {b[1]:5.2f}   y {b[2]:5.2f} .. {b[3]:5.2f}')
+    return '\n'.join(rows)
+
+
+if __name__ == '__main__':
+    print(describe())

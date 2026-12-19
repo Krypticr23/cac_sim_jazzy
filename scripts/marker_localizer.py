@@ -51,10 +51,11 @@ from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from rclpy.duration import Duration
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, Imu
 from std_msgs.msg import String
+from visualization_msgs.msg import Marker, MarkerArray
 from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformListener
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -83,6 +84,15 @@ def mat_of_tf(t):
     M[:3, :3] = R
     M[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
     return M
+
+
+def quat_of_mat(R):
+    """(x, y, z, w) of a rotation matrix."""
+    w = math.sqrt(max(0.0, 1 + R[0, 0] + R[1, 1] + R[2, 2])) / 2
+    x = math.copysign(math.sqrt(max(0.0, 1 + R[0, 0] - R[1, 1] - R[2, 2])) / 2, R[2, 1] - R[1, 2])
+    y = math.copysign(math.sqrt(max(0.0, 1 - R[0, 0] + R[1, 1] - R[2, 2])) / 2, R[0, 2] - R[2, 0])
+    z = math.copysign(math.sqrt(max(0.0, 1 - R[0, 0] - R[1, 1] + R[2, 2])) / 2, R[1, 0] - R[0, 1])
+    return x, y, z, w
 
 
 def pose2(x, y, yaw):
@@ -178,6 +188,12 @@ class MarkerLocalizer(Node):
         self.tf_pub = TransformBroadcaster(self)
         self.status_pub = self.create_publisher(String, '/localization/status', 10)
         self.pose_pub = self.create_publisher(PoseStamped, '/localization/marker_pose', 10)
+        # every tag the camera has seen, where it SAW it: on the map (RViz), latched.
+        # A plate drawn away from the tag's real spot is the localisation error.
+        self.seen = {}                  # id -> (T_map_tag, detections)
+        self.tag_pub = self.create_publisher(
+            MarkerArray, '/localization/tag_markers',
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_subscription(CameraInfo, g('camera_info_topic'), self.on_info, 10)
         self.create_subscription(Image, g('image_topic'), self.on_image, qos_profile_sensor_data)
         self.create_subscription(Imu, g('imu_topic'), self.on_imu, qos_profile_sensor_data)
@@ -232,6 +248,7 @@ class MarkerLocalizer(Node):
             tf_mb = self.lookup(self.map, self.base, stamp).transform
         except TransformException:
             return
+        self.mark_tags(corners, ids, mat_of_tf(tf_mb), msg.header.stamp)
         obj, imgp, used = [], [], []
         for c, i in zip(corners, ids.flatten()):
             if int(i) in self.tags:
@@ -283,6 +300,56 @@ class MarkerLocalizer(Node):
         base_map = pose2(tf_mb.translation.x, tf_mb.translation.y, yaw_of_q(tf_mb.rotation))
         cand = compose2(base_arena, inverse2(base_map))     # arena -> map
         self.accept(cand, len(used), rng, base_arena, msg.header.stamp)
+
+    def mark_tags(self, corners, ids, T_map_base, stamp):
+        """Each tag in this frame, solved on its own (IPPE square) and put on the map
+        through the rover's map pose: /localization/tag_markers, one plate + label per
+        tag id, averaged over its detections. Drawn whether or not the fix is accepted."""
+        h = self.black / 2
+        local = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]], dtype=np.float64)
+        for c, i in zip(corners, ids.flatten()):
+            ok, rvec, tvec = cv2.solvePnP(local, c.reshape(4, 2).astype(np.float64), self.K, self.D,
+                                          flags=cv2.SOLVEPNP_IPPE_SQUARE)
+            if not ok or np.linalg.norm(tvec) > self.get_parameter('max_range').value:
+                continue
+            T_cam_tag = np.eye(4)
+            T_cam_tag[:3, :3] = cv2.Rodrigues(rvec)[0]
+            T_cam_tag[:3, 3] = tvec.flatten()
+            T = T_map_base @ self.T_base_cam @ T_cam_tag
+            prev, n = self.seen.get(int(i), (None, 0))
+            if prev is not None:            # running mean of the position; latest orientation
+                T[:3, 3] = (prev[:3, 3] * n + T[:3, 3]) / (n + 1)
+            first = prev is None
+            self.seen[int(i)] = (T, min(n + 1, 50))
+            if first:
+                x, y = T[0, 3], T[1, 3]
+                self.get_logger().info(f'tag {int(i)} seen: map ({x:.2f}, {y:.2f}), '
+                                       f'{np.linalg.norm(tvec):.2f} m from the camera')
+        arr = MarkerArray()
+        for k, (tid, (T, n)) in enumerate(sorted(self.seen.items())):
+            q = quat_of_mat(T[:3, :3])
+            known = tid in self.tags
+            plate = Marker()
+            plate.header.frame_id, plate.header.stamp = self.map, stamp
+            plate.ns, plate.id, plate.type = 'tag', tid, Marker.CUBE
+            plate.pose.position.x, plate.pose.position.y, plate.pose.position.z = (float(v) for v in T[:3, 3])
+            (plate.pose.orientation.x, plate.pose.orientation.y,
+             plate.pose.orientation.z, plate.pose.orientation.w) = q
+            plate.scale.x = plate.scale.y = G.MARKER_SIDE
+            plate.scale.z = 0.02
+            plate.color.r, plate.color.g, plate.color.b, plate.color.a = \
+                ((0.1, 0.9, 0.2, 0.9) if known else (1.0, 0.5, 0.0, 0.9))
+            label = Marker()
+            label.header = plate.header
+            label.ns, label.id, label.type = 'tag_label', tid, Marker.TEXT_VIEW_FACING
+            label.pose.position.x, label.pose.position.y = plate.pose.position.x, plate.pose.position.y
+            label.pose.position.z = plate.pose.position.z + 0.3
+            label.pose.orientation.w = 1.0
+            label.scale.z = 0.18
+            label.color.r = label.color.g = label.color.b = label.color.a = 1.0
+            label.text = f'tag {tid}' + ('' if known else ' (not a start tag)') + f'  x{n}'
+            arr.markers += [plate, label]
+        self.tag_pub.publish(arr)
 
     @staticmethod
     def rigid(src, dst):
