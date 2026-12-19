@@ -513,9 +513,10 @@
   </xacro:if>
 
   <!-- ================= sensor mast (not in the CAD) =================
-       A straight-up extension of the hopper box's FRONT-RIGHT CORNER (2026-12-19,
-       user): a 30 mm post whose outer faces are flush with the box's front face
-       (base_link x 0.1957) and right face (y -0.1776), rising from the box top.
+       A straight-up extension of the hopper box's FRONT-LEFT CORNER (2026-12-19,
+       user; was the front-right corner, mirrored): a 30 mm post whose outer faces
+       are flush with the box's front face (base_link x 0.1957) and left face
+       (y +0.1686), rising from the box top.
        Nothing sticks out past the body: the camera lens is ON the front-face
        plane, centred on the post; the lidar sits on the post top, pulled in so
        its 76 mm disc is flush with both faces. (Until then the mast stood off the
@@ -524,10 +525,10 @@
        2027 rulebook's 0.75 m height with ~3 cm spare. (Until 2026-12-19: 0.80 /
        0.90 / 0.94, the stand-in's, over the limit.) Settle the real mount from the CAD. -->
   <xacro:property name="box_front" value="0.1957"/>          <!-- base_link x, CAD y 195.7 -->
-  <xacro:property name="box_right" value="-0.1776"/>         <!-- base_link y, CAD x 177.6 -->
+  <xacro:property name="box_left" value="0.1686"/>           <!-- base_link y, CAD x -168.6 -->
   <xacro:property name="mast_w" value="0.03"/>
   <xacro:property name="mast_x" value="${box_front - mast_w/2}"/>
-  <xacro:property name="mast_y" value="${box_right + mast_w/2}"/>
+  <xacro:property name="mast_y" value="${box_left - mast_w/2}"/>
   <xacro:property name="mast_z0" value="0.24"/>               <!-- base_link z: the box top -->
   <xacro:property name="lidar_r" value="0.038"/>
   <xacro:property name="cam_pitch_arg" value="$(arg camera_pitch_deg)"/>
@@ -603,8 +604,8 @@
   <joint name="lidar_joint" type="fixed">
     <parent link="mast_link"/>
     <child link="lidar_link"/>
-    <!-- disc flush with the box's front and right faces; the post top is under it -->
-    <origin xyz="${mast_w/2 - lidar_r} ${lidar_r - mast_w/2} ${lidar_z}" rpy="0 ${lidar_tilt} ${lidar_yaw}"/>
+    <!-- disc flush with the box's front and left faces; the post top is under it -->
+    <origin xyz="${mast_w/2 - lidar_r} ${mast_w/2 - lidar_r} ${lidar_z}" rpy="0 ${lidar_tilt} ${lidar_yaw}"/>
   </joint>
 
   <link name="imu_link">

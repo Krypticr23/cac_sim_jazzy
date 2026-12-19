@@ -40,7 +40,7 @@ as a backup.
 | Hopper | Upper triangle of the frame, split on the side diagonal (top-front to bottom-rear). Sloped floor runs to a rear gate hinged at the top |
 | Electronics bay | Lower triangle, under the hopper floor |
 | Arm | 1-DOF loader pivoting low on the front posts, bucket welded to the arm (no wrist joint). The rover drives the level bucket into the pile, and lifting the arm past vertical turns the bucket over and pours it into the hopper |
-| RealSense | D455-class RGB-D, 848x480, 87 deg FOV, 0.80 m up on a mast off the front-right corner |
+| RealSense | D455-class RGB-D, 848x480, 87 deg FOV, 0.80 m up on a mast at the front-left corner |
 | RPLidar | 2D, A2-class (360 deg, 800 samples, 10 Hz, 0.15-12 m) on top of the same mast, **0.90 m up, pitched 17 deg down** |
 | IMU | Gyro and accelerometer, no magnetometer |
 
