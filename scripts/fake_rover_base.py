@@ -13,7 +13,10 @@ instantly and never slip, so this tests the link and the arithmetic, not tractio
 mcu_protocol:=drive): "HELLO,1" -> "HELLO_ACK,1,ESP32_ROVER,1", "DRIVE,seq,l,r"
 (raw pwm -255..255) -> "ACK,seq", "STOP,seq", "PING" -> "PONG"; "RC,<ch5>,<l>,<r>"
 every 50 ms (ch5 1000 = auto; --rc-manual sends 2000, the transmitter override);
-motors off after 300 ms with no command (HOST_TIMEOUT). No encoders, as the sketch.
+motors off after 300 ms with no command (HOST_TIMEOUT). No encoders, as the v1 sketch;
+--enc plays the v2 board (motor_esp32_v2): "ENC,<ts_ms>,<fl>,<fr>,<rl>,<rr>" every 20 ms,
+x4 counts from wheel speed = pwm / 255 * max_speed (--enc-stop: the encoders go quiet
+after that many s, to test the bridge's fallback).
 
 Motor events go to stdout. Stops by itself on SIGINT or SIGTERM.
 """
@@ -37,7 +40,9 @@ def drive_board(args, master, running):
     """The team ESP32 sketch's side of the link (see the docstring)."""
     pwm = [0, 0]
     buf = b''
-    last_cmd = last_rc = time.monotonic()
+    last_cmd = last_rc = last_enc = t0 = time.monotonic()
+    ticks_per_m = args.ticks_per_rev / (2 * math.pi * args.wheel_radius)
+    enc = [0.0, 0.0, 0.0, 0.0]          # FL, FR, RL, RR
     ch5 = 2000 if args.rc_manual else 1000
     while running[0]:
         if select.select([master], [], [], 0.005)[0]:
@@ -74,6 +79,13 @@ def drive_board(args, master, running):
         if now - last_cmd > DRIVE_TIMEOUT_S and pwm != [0, 0]:
             pwm = [0, 0]
             print('host timeout stop', flush=True)
+        if args.enc and now - last_enc >= REPORT_S:
+            dt, last_enc = now - last_enc, now
+            for i, side in enumerate((0, 1, 0, 1)):
+                enc[i] += pwm[side] / 255 * args.max_speed * dt * ticks_per_m
+            if not args.enc_stop or now - t0 < args.enc_stop:
+                ms = int((now - t0) * 1000)
+                os.write(master, ('ENC,%d,%d,%d,%d,%d\r\n' % (ms, *(round(v) for v in enc))).encode())
         if now - last_rc >= RC_PERIOD_S:
             last_rc = now
             os.write(master, f'RC,{ch5},{pwm[0]},{pwm[1]}\r\n'.encode())
@@ -88,6 +100,8 @@ def main():
     ap.add_argument('--no-encoders', action='store_true', help='no "E" lines, as HAVE_ENCODERS 0')
     ap.add_argument('--protocol', choices=('cac', 'drive'), default='cac',
                     help="cac: firmware/rover_base; drive: the team's ESP32 sketch")
+    ap.add_argument('--enc', action='store_true', help='drive: send ENC lines, as the v2 board')
+    ap.add_argument('--enc-stop', type=float, default=0.0, help='drive --enc: stop ENC after this many s')
     ap.add_argument('--rc-manual', action='store_true', help='drive: report the RC override as on')
     args = ap.parse_args()
 

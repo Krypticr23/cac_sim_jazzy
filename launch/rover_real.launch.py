@@ -150,6 +150,7 @@ def launch_setup(context):
         Node(package='cac_sim', executable='rover_bridge.py', name='rover_bridge', output='screen',
              parameters=[{'port': a['mcu_port'],
                           'encoders': on('encoders'),
+                          'ticks_per_rev': float(a['ticks_per_rev']),
                           'protocol': a['mcu_protocol'],
                           'pwm_limit': int(a['pwm_limit']),
                           'max_wheel_speed': float(a['max_wheel_speed']),
@@ -286,7 +287,12 @@ def generate_launch_description():
             description='mcu_protocol:=drive: wheel m/s at pwm 255 (50 rpm x 0.160 m wheel; measure it)'),
         arg('track_scale', default_value='1.0',
             description='effective skid-steer track / wheel track; calibrate.py spin measures it'),
-        arg('encoders', default_value='true', description='false: odometry dead-reckoned from commands'),
+        arg('encoders', default_value='true',
+            description='false: odometry dead-reckoned from commands. mcu_protocol:=drive uses the v2 '
+                        "board's ENC lines while they arrive and dead-reckons without them"),
+        arg('ticks_per_rev', default_value='1440',
+            description='encoder counts per WHEEL turn as the board sends them (v2: x4 quadrature, '
+                        'so 4 x encoder lines x gearbox ratio); measure: calibrate.py drive'),
         arg('mapping', default_value='slam_toolbox', description='slam_toolbox, rtabmap or none'),
         arg('lidar_yaw_deg', default_value='0',
             description='lidar yaw on the mast; 180 if forward driving shows up as backward ICP odometry'),

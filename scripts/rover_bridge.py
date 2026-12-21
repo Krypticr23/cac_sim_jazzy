@@ -26,6 +26,13 @@ Serial side, ASCII lines at `baud`; two protocols (parameter `protocol`):
                 ch5 > 1500 = the RC transmitter has taken over (manual) and DRIVE is
                 ignored by the MCU. No speed loop: m/s -> pwm is linear with
                 `max_wheel_speed` (m/s at pwm 255) and capped at `pwm_limit`.
+                "ENC,<ts_ms>,<fl>,<fr>,<rl>,<rr>" at 50 Hz from the v2 board
+                (motor_esp32_v2): cumulative x4 counts per wheel. Left = mean of FL and
+                RL, right = mean of FR and RR, then the same swap_sides / invert_*
+                as the pwm, so set the sketch's ENC_INV so that a POSITIVE pwm on a
+                wheel counts UP. The v1 sketch sends no ENC: odometry is then
+                dead-reckoned from the commands, as it is whenever ENC stops for
+                `enc_timeout` s (a dead encoder board must not freeze /odom).
 
 SAFETY. The rover stops if /cmd_vel goes quiet for cmd_timeout s, if /estop
 is true, or if the serial link drops; the firmware has its own watchdog and
@@ -99,10 +106,13 @@ class RoverBridge(Node):
         self.manual = False            # drive protocol: RC override active (MCU says so)
         self.rc_pwm = (0, 0)
         self.hello = False
-        if self.protocol == 'drive' and self.encoders:
-            # the team sketch sends no ticks: /odom would sit still forever
-            self.get_logger().warn('protocol drive has no encoder data: encoders forced false')
-            self.encoders = False
+        # drive protocol: ENC lines are used while they arrive (v2 board), dead reckoning otherwise
+        self.enc_timeout = p('enc_timeout', 0.5).value         # s
+        self.enc_seen = None           # monotonic time of the last ENC line
+        self.enc_ts = None             # its board time (ms): going backwards = the board rebooted
+        self.enc_counts = None         # FL, FR, RL, RR as received
+        self.enc_bad = 0               # ENC lines that did not parse
+        self.enc_lost = False          # ENC went quiet after it had started (logged once)
 
         self.cmd = (0.0, 0.0)          # target wheel speeds, m/s
         self.out = [0.0, 0.0]          # ramped wheel speeds actually sent
@@ -184,7 +194,7 @@ class RoverBridge(Node):
                 self.get_logger().error(f'serial read failed: {e}')
                 with self.lock:
                     self.ser = None
-                self.last_ticks = None
+                self.last_ticks = self.enc_ts = None
                 continue
             line = raw.decode(errors='ignore').strip()
             if line.startswith('E ') and self.encoders:
@@ -198,9 +208,38 @@ class RoverBridge(Node):
             elif self.protocol == 'drive':
                 self.on_drive_line(line)
 
+    def enc_live(self):
+        """Are wheel ticks driving /odom right now?"""
+        if self.protocol == 'cac':
+            return self.encoders
+        return (self.encoders and self.enc_seen is not None
+                and time.monotonic() - self.enc_seen < self.enc_timeout)
+
+    def on_enc(self, f):
+        try:
+            ts, fl, fr, rl, rr = (int(v) for v in f[1:6])
+        except ValueError:
+            self.enc_bad += 1
+            return
+        now = time.monotonic()
+        if self.enc_ts is not None and ts < self.enc_ts:
+            self.get_logger().warn('ENC: board time went backwards (MCU rebooted): counts restart')
+            self.last_ticks = None
+        elif self.enc_seen is not None and now - self.enc_seen >= self.enc_timeout:
+            # the gap was dead-reckoned already; its ticks must not be counted twice
+            self.last_ticks = None
+        if self.enc_seen is None:
+            self.get_logger().info('ENC lines arriving: wheel odometry from the encoders'
+                                   + ('' if self.encoders else ' NOT used (encoders:=false)'))
+        self.enc_seen, self.enc_ts, self.enc_counts = now, ts, (fl, fr, rl, rr)
+        if self.encoders:
+            self.on_ticks(*self.hw_unmap((fl + rl) / 2, (fr + rr) / 2), t=ts / 1000.0)
+
     def on_drive_line(self, line):
         f = line.split(',')
-        if f[0] == 'RC' and len(f) == 4:
+        if f[0] == 'ENC' and len(f) == 6:
+            self.on_enc(f)
+        elif f[0] == 'RC' and len(f) == 4:
             try:
                 ch5, left, right = int(f[1]), int(f[2]), int(f[3])
             except ValueError:
@@ -261,8 +300,9 @@ class RoverBridge(Node):
             self.write(f'STOP,{self.seq}')
 
     # ------------------------------------------------------------- odometry
-    def on_ticks(self, left, right):
-        now = time.monotonic()
+    def on_ticks(self, left, right, t=None):
+        """Cumulative left/right ticks; t = the board's timestamp in s if it sends one."""
+        now = time.monotonic() if t is None else t
         if self.last_ticks is None:
             self.last_ticks, self.last_tick_time = (left, right), now
             return
@@ -322,7 +362,15 @@ class RoverBridge(Node):
         applied = self.send_speeds(*self.out)
         if self.manual:                # the MCU drives from RC; dead-reckon what it applies
             applied = tuple(v * self.max_ws / 255 for v in self.hw_unmap(*self.rc_pwm))
-        if not self.encoders:      # dead reckoning from what was commanded
+        live = self.enc_live()
+        if self.protocol == 'drive' and self.encoders and self.enc_seen is not None and live == self.enc_lost:
+            self.enc_lost = not live
+            if self.enc_lost:
+                self.get_logger().error(f'ENC lines stopped (> {self.enc_timeout} s): odometry now '
+                                        'dead-reckoned from the commands')
+            else:
+                self.get_logger().info('ENC lines back: odometry from the encoders again')
+        if not live:               # dead reckoning from what was commanded
             self.integrate(applied[0] * dt, applied[1] * dt, dt)
         self.publish_odom()
 
@@ -330,6 +378,13 @@ class RoverBridge(Node):
         link = 'connected' if self.ser is not None else 'DISCONNECTED'
         if self.protocol == 'drive' and self.ser is not None and not self.hello:
             link += ' (no HELLO_ACK yet: wrong firmware/port?)'
+        if self.protocol == 'drive':
+            if self.enc_counts is None:
+                link += ', no ENC (dead reckoning)'
+            else:
+                link += (f', ENC {"live" if self.enc_live() else "STALE (dead reckoning)"} '
+                         f'FL {self.enc_counts[0]} FR {self.enc_counts[1]} '
+                         f'RL {self.enc_counts[2]} RR {self.enc_counts[3]}')
         cmd = 'RC MANUAL' if self.manual else 'estop' if self.estop else ('idle' if time.monotonic() - self.last_cmd > self.cmd_timeout else 'driving')
         self.status_pub.publish(String(data=f'serial {link}, {cmd}, wheels {self.out[0]:+.2f} {self.out[1]:+.2f} m/s, '
                                             f'odom ({self.x:.2f}, {self.y:.2f}, {math.degrees(self.th):.0f} deg)'))

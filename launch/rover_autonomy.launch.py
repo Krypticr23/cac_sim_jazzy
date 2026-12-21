@@ -70,7 +70,8 @@ CAM = '/camera/camera'      # realsense2_camera 4.5x, as rover_real.launch.py
 PASS = ('lidar_port', 'lidar_baud', 'mcu_port', 'swap_sides', 'invert_left', 'invert_right',
         'pwm_limit', 'max_wheel_speed', 'track_scale', 'lidar_yaw_deg', 'lidar_tilt_deg', 'camera_height',
         'camera_pitch_deg', 'lidar_height', 'odom_source', 'profile', 'database_path',
-        'lidar_range_max', 'rviz', 'yolo', 'yolo_weights', 'yolo_rate', 'power_log', 'arm')
+        'lidar_range_max', 'rviz', 'yolo', 'yolo_weights', 'yolo_rate', 'power_log', 'arm',
+        'encoders', 'ticks_per_rev')
 
 
 def launch_setup(context):
@@ -97,7 +98,7 @@ def launch_setup(context):
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(share, 'launch', 'rover_real.launch.py')),
             launch_arguments={'model': 'cac_bot', 'mapping': 'rtabmap', 'nav': 'true',
-                              'encoders': 'false', 'mcu_protocol': 'drive',
+                              'mcu_protocol': 'drive',
                               'power_out': os.path.join(run_dir, 'power.csv') if record else '',
                               **{k: a[k] for k in PASS}}.items()),
         ExecuteProcess(cmd=[py, os.path.join(scripts, 'marker_localizer.py'), '--ros-args',
@@ -161,6 +162,9 @@ def generate_launch_description():
         arg('pwm_limit', default_value='80', description='max |pwm| of 255; keep it low at first'),
         arg('max_wheel_speed', default_value='0.419', description='wheel m/s at pwm 255: calibrate.py drive'),
         arg('track_scale', default_value='1.0', description='effective / wheel track: calibrate.py spin'),
+        arg('encoders', default_value='true',
+            description="use the v2 drive board's ENC lines for /odom (dead reckoning without them)"),
+        arg('ticks_per_rev', default_value='1440', description='encoder counts per wheel turn (x4)'),
         arg('lidar_tilt_deg', default_value='0', description='the real lidar is level'),
         arg('lidar_yaw_deg', default_value='0',
             description='180 if forward driving shows as backward ICP odometry'),

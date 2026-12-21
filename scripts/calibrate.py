@@ -26,6 +26,11 @@ drive      Commands --dist at --speed; the bridge's /odom is what was COMMANDED
            (no encoders: dead reckoning). The travelled distance is /odom_icp, or a
            tape measure with --tape (you type it in, the best truth there is).
            new max_wheel_speed = old x travelled / commanded.
+           With the v2 drive board's encoders live (/rover/status "ENC live"), /odom
+           is what the WHEELS turned instead, so it gives two numbers:
+           new ticks_per_rev = old x encoder distance / travelled, and
+           new max_wheel_speed = old x true steady speed / --speed (the middle half of
+           the run, so the start ramp does not count).
 spin       Turns until the gyro has --turns x 360 deg; compares the yaw the bridge
            commanded. Skid steer on sand over a hard floor skates: the effective
            track is wider than the wheel track. new track_scale = old x commanded / gyro.
@@ -126,6 +131,9 @@ def main():
             self.create_subscription(Image, img_t, lambda m: setattr(self, 'image', m), qos_profile_sensor_data)
             self.create_subscription(CameraInfo, info_t, self.on_info, 10)
             self.create_subscription(String, '/safety/status', lambda m: setattr(self, 'safety', json.loads(m.data)), 10)
+            self.rover_status = ''
+            self.create_subscription(String, '/rover/status', lambda m: setattr(self, 'rover_status', m.data), 10)
+            self.odom_hist = []        # (t, x, y) of /odom, for drive's steady speed
             self.cmd = self.create_publisher(Twist, '/cmd_vel', 10)
             self.yaw_gyro = 0.0
             self.t_imu = None
@@ -133,6 +141,8 @@ def main():
         def _pose(self, key, m):
             p = m.pose.pose
             setattr(self, key, (p.position.x, p.position.y, yaw_of(p.orientation)))
+            if key == 'odom':
+                self.odom_hist = self.odom_hist[-2000:] + [(self.now(), p.position.x, p.position.y)]
 
         def on_info(self, m):
             if m.k[0] > 0:
@@ -209,7 +219,10 @@ def main():
 
     rclpy.init()
     n = Cal()
-    ex = rclpy.executors.MultiThreadedExecutor()
+    # Single-threaded: rclpy's MultiThreadedExecutor spun a whole core here and starved
+    # the main thread's /cmd_vel loop for up to 2.7 s (measured 2026-12-21), past the
+    # bridge's 0.5 s cmd_timeout, so the rover drove in jerks during 'drive'.
+    ex = rclpy.executors.SingleThreadedExecutor()
     ex.add_node(n)
     threading.Thread(target=ex.spin, daemon=True).start()
     try:
@@ -288,6 +301,10 @@ def direction(n, a):
 def drive(n, a):
     need(n, 'odom')
     o0, i0 = n.odom, n.icp
+    enc = 'ENC live' in n.rover_status
+    t_start = n.now()
+    print('/odom from the ENCODERS (v2 board): calibrating ticks_per_rev and max_wheel_speed' if enc else
+          '/odom dead-reckoned from the commands (no encoders): calibrating max_wheel_speed')
     print(f'driving {a.dist:.2f} m at {a.speed:.2f} m/s (commanded)')
     n.drive(a.speed, 0.0, lambda: math.hypot(*rel(o0, n.odom)[:2]) >= a.dist, timeout=a.dist / a.speed * 1.6 + 5)
     n.wait(1.5)
@@ -302,6 +319,9 @@ def drive(n, a):
         got, src = math.hypot(d[0], d[1]), '/odom_icp'
     else:
         sys.exit('no /odom_icp: run with --tape and measure the distance')
+    if enc:
+        drive_enc(n, a, o0, t_start, cmd, got, src)
+        return
     old = n.bridge_param('max_wheel_speed')
     ratio = got / cmd
     print(f'\ncommanded {cmd:.3f} m, travelled {got:.3f} m ({src}): ratio {ratio:.3f}')
@@ -311,6 +331,36 @@ def drive(n, a):
         print(f'multiply max_wheel_speed by {ratio:.3f} (could not read the bridge parameter)')
     if not 0.5 < ratio < 1.5:
         print('WARNING: far from 1. Check pwm_limit (the bridge caps the pwm) and that ICP tracked.')
+
+
+def drive_enc(n, a, o0, t_start, enc_d, got, src):
+    """drive with encoders: /odom (enc_d) is the wheels' own distance."""
+    scale = got / enc_d                     # true metres per encoder metre
+    old_t = n.bridge_param('ticks_per_rev')
+    print(f'\nencoders {enc_d:.3f} m, travelled {got:.3f} m ({src}): ratio {scale:.3f}')
+    if old_t:
+        print(f'ticks_per_rev {old_t:.1f} -> {old_t / scale:.1f}   (launch arg ticks_per_rev)')
+    else:
+        print(f'divide ticks_per_rev by {scale:.3f} (could not read the bridge parameter)')
+    # steady speed: the middle half of the encoder distance, after the ramp and before the stop
+    h = [(t, math.hypot(*rel(o0, (x, y, 0.0))[:2])) for t, x, y in n.odom_hist if t >= t_start]
+    mid = [(t, d) for t, d in h if 0.25 * enc_d <= d <= 0.75 * enc_d]
+    if len(mid) < 5 or mid[-1][0] - mid[0][0] < 0.5:
+        print('too few /odom samples in the middle of the run for the speed: drive further (--dist)')
+        return
+    v_true = (mid[-1][1] - mid[0][1]) / (mid[-1][0] - mid[0][0]) * scale
+    ratio = v_true / a.speed
+    old = n.bridge_param('max_wheel_speed')
+    print(f'steady speed {v_true:.3f} m/s for {a.speed:.3f} commanded: ratio {ratio:.3f}')
+    if old:
+        print(f'max_wheel_speed {old:.4f} -> {old * ratio:.4f}   (launch arg max_wheel_speed)')
+    else:
+        print(f'multiply max_wheel_speed by {ratio:.3f} (could not read the bridge parameter)')
+    if not 0.5 < scale < 1.5:
+        print('WARNING: the encoder distance is far off. Check ticks_per_rev is counts per WHEEL turn x4, '
+              'and that the four ENC counts in /rover/status all count up driving forward.')
+    if not 0.5 < ratio < 1.5:
+        print('WARNING: the speed is far off. Check pwm_limit (the bridge caps the pwm).')
 
 
 def spin(n, a):
