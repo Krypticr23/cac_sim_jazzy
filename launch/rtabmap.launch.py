@@ -156,6 +156,15 @@ RTABMAP_PARAMS = {
     'Grid/MaxObstacleHeight': '1.2',
     'Grid/MinGroundHeight': '-0.35',  # see the crater note in the README
     'Grid/RayTracing': 'true',
+    # Drop obstacle points with fewer than 8 others within 0.1 m. Inside 4 m the
+    # far ground rows still gave scattered false cells, an arc 3.4-4.0 m out that
+    # closed the slalom corridor (2026-12-21, servo bot, slalom seed 2: 210 of 612
+    # occupied cells false). Reprocessing against truth, false cells / boulders kept:
+    # slalom 2 210 -> 17 (8/8), slalom 1 99 -> 20 (12/12), dense 2 51 -> 42 (11/11),
+    # random 2 70 -> 58 (9/9). A 3.5 m range instead cut slalom 2 to 34 but lost
+    # 2 of its 8 boulders; MaxGroundAngle 35 barely helped (192).
+    'Grid/NoiseFilteringRadius': '0.1',
+    'Grid/NoiseFilteringMinNeighbors': '8',
 
     # --- Memory -------------------------------------------------------------
     'Mem/IncrementalMemory': 'true',
@@ -424,7 +433,12 @@ def generate_launch_description():
             'odom_source', default_value='wheel',
             description="'wheel' for EKF wheel+IMU, 'visual' for RGB-D, 'icp' for LiDAR ICP"),
         DeclareLaunchArgument(
-            'odom_linear_variance', default_value='0.001',
+            # 1e-4, not 1e-3: at 1e-3 (3 cm a link) a FALSE loop closure 134 nodes back
+            # spread its 3 m error at ~2 cm a link, under 1 sigma everywhere, so
+            # RGBD/OptimizeMaxError let it through and the map jumped 3.07 m (2026-12-20,
+            # slalom seed 2; random seed 2: 0.97 m). Reprocessing 4 runs' databases at 1e-4:
+            # both false closures rejected, the true ones kept (27/28, 75/73, 118/116, 93/100).
+            'odom_linear_variance', default_value='0.0001',
             description='per-link odometry variance, m^2, when odometry is read from TF'),
         DeclareLaunchArgument(
             'icp_range_min', default_value=LIDAR_PARAMS['Icp/RangeMin'],

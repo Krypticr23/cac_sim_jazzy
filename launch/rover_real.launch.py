@@ -125,7 +125,9 @@ def launch_setup(context):
     model = a['model']
     if model not in DRIVE:
         raise RuntimeError(f'model:={model}: expected one of {sorted(DRIVE)}')
-    wheel_r, track = DRIVE[model]
+    wheel_r, track = DRIVE[model]       # the servo-arm robot: same wheels and track (BOT_URDF)
+    if a['arm'].lower() not in ('false', 'true', 'servo'):
+        raise RuntimeError(f"arm:={a['arm']}: expected false, servo or true")
     description = xacro.process_file(os.path.join(share, 'urdf', f'{model}.urdf.xacro'),
                                      mappings={'lidar_tilt_deg': tilt,
                                                'lidar_yaw_deg': a['lidar_yaw_deg'],
@@ -213,10 +215,13 @@ def launch_setup(context):
             }))
 
     if on('nav'):
+        # the servo-arm robot drives with its arm tucked inside a slightly wider box
+        # (nav.launch.py MODEL_OVERRIDES['cac_bot_servo'])
+        nav_model = 'cac_bot_servo' if model == 'cac_bot' and a['arm'] == 'servo' else model
         out.append(include(os.path.join(share, 'launch', 'nav.launch.py'), {
             'use_sim_time': 'false',
             'profile': a['profile'],
-            'model': model,
+            'model': nav_model,
             'depth_topic': CAM + '/aligned_depth_to_color/image_raw',
             'depth_info_topic': CAM + '/aligned_depth_to_color/camera_info',
             'rgb_topic': CAM + '/color/image_raw',
@@ -291,8 +296,9 @@ def generate_launch_description():
         arg('camera_pitch_deg', default_value='', description='cac_bot: camera pitch, deg down (empty: sim 15)'),
         arg('lidar_height', default_value='', description='cac_bot: lidar above ground, m (empty: sim 0.70)'),
         arg('arm', default_value='false',
-            description='cac_bot: true = the CAD loader arm and gate in the URDF; false = chassis '
-                        'and sensors only (the real arm is being rebuilt; nothing drives it yet)'),
+            description='cac_bot: false = chassis and sensors only; servo = the 4-servo arm '
+                        '(BOT_URDF, bot_arm drives it: its joints come from servo_driver on '
+                        '/joint_states); true = the old CAD loader arm and gate'),
         arg('realsense', default_value='', description='empty = on with rtabmap, off otherwise'),
         arg('profile', default_value='jetson', description="RTAB-Map settings: 'jetson' or 'pc'"),
         arg('lidar_range_max', default_value='0.0', description='RTAB-Map lidar range cap, m; the wall rule'),

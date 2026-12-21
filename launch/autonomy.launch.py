@@ -6,6 +6,7 @@ crater detection, the dig pile and the sensor-only mission, in one launch.
     ros2 launch cac_sim autonomy.launch.py                         # rulebook schematic
     ros2 launch cac_sim autonomy.launch.py variant:=random seed:=3
     ros2 launch cac_sim autonomy.launch.py variant:=slalom seed:=2 gui:=false evaluate:=true
+    ros2 launch cac_sim autonomy.launch.py arm:=servo              # the 4-servo arm robot
     python3 scripts/arena_variants.py --list                       # the variants
 
 Order of things (sim time):
@@ -18,6 +19,12 @@ Order of things (sim time):
     8 s   the dig pile: spawn_cubes.py at the layout's pile position
     mission_delay  autonomous_mission.py (mission:=false to drive it yourself)
     evaluate:=true evaluate_run.py alongside, writing <run_dir>/result.json
+
+arm:=servo (the BOT_URDF robot, 2026-12-20): cac_bot arm:=servo, Nav2 footprint
+cac_bot_servo, bot_arm's servo_driver (backend gazebo) for the arm, a pile of
+5 cm cubes (10 cm ones do not fit the 9 cm collector) and the mission with
+--arm servo. All physics, nothing scripted: the collector digs 15 mm under grade
+(it passes through the terrain, the cubes do not) and curls them up.
 
 THE AUTONOMY STACK NEVER READS layout.json OR /ground_truth/pose: the start
 pose goes to Gazebo only, and the pile position to the spawner only. The
@@ -43,8 +50,11 @@ def launch_setup(context):
     a = {k: LaunchConfiguration(k).perform(context) for k in
          ('variant', 'seed', 'run_dir', 'gui', 'mission', 'mission_delay', 'evaluate', 'cycles',
           'scoops', 'time_limit', 'rtabmap_profile', 'tag_family', 'berm', 'arena', 'record',
-          'drive_only', 'nose', 'yolo_layer', 'tag_top')}
+          'drive_only', 'nose', 'yolo_layer', 'boulder_fill', 'tag_top', 'arm', 'arm_gui', 'curls')}
     drive_only = a['drive_only'].lower() == 'true'
+    servo = a['arm'] == 'servo' and not drive_only
+    if a['arm'] not in ('cad', 'servo'):
+        raise RuntimeError(f"arm must be cad or servo, not {a['arm']!r}")
     run_dir = os.path.expanduser(a['run_dir'] or f'/tmp/cac_runs/{a["variant"]}_{a["seed"]}')
     sys.path.insert(0, SCRIPTS)
     # the world's tag textures (gen_competition reads it at import) and the localizer
@@ -68,15 +78,15 @@ def launch_setup(context):
                               'x': f'{s["world_x"]:.4f}', 'y': f'{s["world_y"]:.4f}',
                               'yaw': f'{s["yaw"]:.4f}', 'gui': a['gui'], 'route_markers': 'false',
                               'gate_stroke': '0.14', 'gate_jambs': 'false',
-                              'arm': 'false' if drive_only else 'true'}.items()),
+                              'arm': 'false' if drive_only else ('servo' if servo else 'true')}.items()),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(HERE, 'rtabmap.launch.py')),
             launch_arguments={'viz': 'false', 'profile': a['rtabmap_profile'],
                               'database_path': os.path.join(run_dir, 'rtabmap.db')}.items()),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(HERE, 'nav.launch.py')),
-            launch_arguments={'model': 'cac_bot', 'use_sim_time': 'true',
-                              'yolo': a['yolo_layer']}.items()),
+            launch_arguments={'model': 'cac_bot_servo' if servo else 'cac_bot', 'use_sim_time': 'true',
+                              'yolo': a['yolo_layer'], 'boulder_fill': a['boulder_fill']}.items()),
         ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'marker_localizer.py'),
                             '--ros-args', '-p', 'use_sim_time:=true',
                             '-p', f'tag_family:={a["tag_family"]}'], output='screen'),
@@ -90,12 +100,33 @@ def launch_setup(context):
                             '--ros-args', '-p', 'use_sim_time:=true'], output='screen'),
         # no sim time: a fixed band on a wall-clock timer (see arena_keepout.py)
         ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'arena_keepout.py')], output='screen'),
+    ] + ([
+        # half-seen boulders completed as discs for the planner (/boulder/grid). OFF by
+        # default: 2026-12-21 suite r8 (servo) 0/4 hard maps done with it vs 2/4 without,
+        # more 'no valid path' (discs correct to ~0.15 m, but they close marginal gaps)
+        ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'boulder_fill.py'),
+                            '--ros-args', '-p', 'use_sim_time:=true'], output='screen'),
+    ] if a['boulder_fill'].lower() == 'true' else []) + [
         TimerAction(period=8.0, actions=[ExecuteProcess(
             cmd=[py, os.path.join(SCRIPTS, 'spawn_cubes.py'), '--at', f'{p["world_x"]:.4f}', f'{p["world_y"]:.4f}',
                  '--cols', str(p['cols']), '--rows', str(p['rows']), '--layers', str(p['layers']),
-                 '--benches', '1', '--pad', f'{p["world_x"] - 0.35:.4f}', f'{p["world_y"]:.4f}', '1.5', '0.9'],
+                 '--benches', '1', '--pad', f'{p["world_x"] - 0.35:.4f}', f'{p["world_y"]:.4f}', '1.5', '0.9']
+                # servo: a 0.33 m wide heap of 5 cm cubes (same density), 3 layers so it stands
+                # 0.16 m for the pile finder. 32 cubes: 65 ran the sim at 0.13x real time
+                # while the collector worked the pile (2026-12-20)
+                + (['--size', '0.05', '--mass', '0.0375', '--cols', '6', '--rows', '3', '--layers', '3']
+                   if servo else []),
             output='screen')]),
     ]
+    if servo:
+        from ament_index_python.packages import get_package_share_directory
+        out += [
+            # the arm's servo driver, as on the robot (backend gazebo); waits for /joint_states
+            TimerAction(period=8.0, actions=[IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(os.path.join(get_package_share_directory('bot_arm'),
+                                                           'launch', 'arm.launch.py')),
+                launch_arguments={'sim': 'true', 'gui': a['arm_gui']}.items())]),
+        ]
     if a['record'].lower() == 'true':
         # the real rover's run log (run_logger.py -> run_report.py), to test those tools here
         out.append(ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'run_logger.py'), '--ros-args',
@@ -106,7 +137,8 @@ def launch_setup(context):
         out.append(TimerAction(period=float(a['mission_delay']), actions=[ExecuteProcess(
             cmd=[py, os.path.join(SCRIPTS, 'autonomous_mission.py'), '--cycles', a['cycles'],
                  '--scoops', a['scoops'], '--time-limit', a['time_limit']]
-                + (['--drive-only', '--nose', a['nose']] if drive_only else []),
+                + (['--drive-only', '--nose', a['nose']] if drive_only else [])
+                + (['--arm', 'servo', '--curls', a['curls']] if servo else []),
             output='screen')]))
     if a['evaluate'].lower() == 'true':
         out.append(ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'evaluate_run.py'), '--run-dir', run_dir,
@@ -133,11 +165,17 @@ def generate_launch_description():
         arg('evaluate', default_value='false'),
         arg('record', default_value='false', description='run_logger.py into run_dir (as on the rover)'),
         arg('cycles', default_value='2'),
+        arg('boulder_fill', default_value='false',
+            description='true: complete half-seen boulders as discs in the planner costmap (scripts/boulder_fill.py)'),
         arg('yolo_layer', default_value='false',
             description='true: Nav2 global costmap reads /yolo/grid (start the cac_yolo detector yourself)'),
         arg('drive_only', default_value='false',
             description='true: the real rover\'s arm-free mission (--drive-only) on a cac_bot '
                         'with no arm or gate in its URDF'),
+        arg('arm', default_value='cad',
+            description='cad: the lift-arm bucket; servo: the 4-servo arm robot (bot_arm)'),
+        arg('arm_gui', default_value='false', description='arm:=servo: bot_arm slider panel'),
+        arg('curls', default_value='3', description='arm:=servo: dig-curl-dump repeats per dig stop'),
         arg('nose', default_value='0.24', description='drive_only: m, base_footprint to the chassis front'),
         arg('scoops', default_value='2'),
         arg('time_limit', default_value='600'),

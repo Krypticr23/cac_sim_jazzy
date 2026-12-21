@@ -58,6 +58,7 @@ PC_OVERRIDES = [
 # wheels and mast to +-0.26. It pivots near its middle, so the Hybrid-A* turning
 # radius comes down; turn-in-place stays OFF in the controller all the same.
 CAC_BOT_FOOTPRINT = "[[0.44, 0.26], [0.44, -0.26], [-0.24, -0.26], [-0.24, 0.26]]"
+CAC_BOT_SERVO_FOOTPRINT = "[[0.44, 0.27], [0.44, -0.28], [-0.24, -0.28], [-0.24, 0.27]]"
 MODEL_OVERRIDES = {
     'rover': [],
     'cac_bot': [
@@ -65,11 +66,25 @@ MODEL_OVERRIDES = {
         (['global_costmap', 'global_costmap'], 'footprint', CAC_BOT_FOOTPRINT),
         (['planner_server'], 'GridBased', {'minimum_turning_radius': 0.40}),
     ],
+    # cac_bot arm:=servo (the 4-servo arm, BOT_URDF 2026-12-20): it drives with the arm
+    # TUCKED (bot_arm pose tuck: y >= -0.253, x <= 0.43 from base_footprint). Out in
+    # carry/stow it reaches y -0.36, and with that footprint (y -0.38) the planner found
+    # no way through dense seed 2's boulders, where this one does (2026-12-20).
+    'cac_bot_servo': [
+        (['local_costmap', 'local_costmap'], 'footprint', CAC_BOT_SERVO_FOOTPRINT),
+        (['global_costmap', 'global_costmap'], 'footprint', CAC_BOT_SERVO_FOOTPRINT),
+        (['planner_server'], 'GridBased', {'minimum_turning_radius': 0.40}),
+        # RPP's collision check looks 1.0 s (0.28 m at full speed) along the commanded
+        # arc, not 1.5 s: with 1.5 s the servo bot stalled 'collision ahead' for most of
+        # the slalom/dense outbound legs, beside boulders the global path cleared
+        # (2026-12-21 suites r6/r8: 47-920 stall messages a run vs 7-26 for cac_bot)
+        (['controller_server'], 'FollowPath', {'max_allowed_time_to_collision_up_to_carrot': 1.0}),
+    ],
 }
 
 
 def resolved_params(src, use_sim_time, profile, model='rover', odom_topic='/odometry/filtered',
-                    yolo=False):
+                    yolo=False, boulder_fill=False):
     """The yaml with use_sim_time in every node and the profile applied. One file
     for the container AND the components: the costmaps are child nodes of
     controller_server / planner_server and only see the container's params file."""
@@ -99,6 +114,10 @@ def resolved_params(src, use_sim_time, profile, model='rover', odom_topic='/odom
         # drive-only sim run). So it is only in the costmap when YOLO runs.
         gp = doc['global_costmap']['global_costmap']['ros__parameters']
         gp['plugins'] = [p for p in gp['plugins'] if p != 'yolo_layer']
+    if not boulder_fill:
+        # the same for boulder_layer: only when scripts/boulder_fill.py runs
+        gp = doc['global_costmap']['global_costmap']['ros__parameters']
+        gp['plugins'] = [p for p in gp['plugins'] if p != 'boulder_layer']
     overrides = (PC_OVERRIDES if profile == 'pc' else []) + MODEL_OVERRIDES[model]
     if overrides:
         for path, key, val in overrides:
@@ -126,7 +145,8 @@ def launch_setup(context):
     if a['model'] not in MODEL_OVERRIDES:
         raise RuntimeError(f"model must be one of {sorted(MODEL_OVERRIDES)}, not '{a['model']}'")
     params = resolved_params(os.path.join(share, 'config', 'nav2_rover.yaml'), sim_time, profile,
-                             a['model'], a['odom_topic'], a['yolo'].lower() == 'true')
+                             a['model'], a['odom_topic'], a['yolo'].lower() == 'true',
+                             a['boulder_fill'].lower() == 'true')
     sim = {'use_sim_time': sim_time}
     bts = os.path.join(share, 'config', 'behavior_trees')
 
@@ -196,7 +216,7 @@ def generate_launch_description():
     return LaunchDescription([
         arg('use_sim_time', default_value='true', description='false on the real rover'),
         arg('profile', default_value='jetson', description="'jetson' (lighter) or 'pc'"),
-        arg('model', default_value='rover', description="'rover' or 'cac_bot': footprint and turning radius"),
+        arg('model', default_value='rover', description="'rover', 'cac_bot' or 'cac_bot_servo': footprint and turning radius"),
         arg('depth_topic', default_value='/rgbd/depth_image'),
         arg('depth_info_topic', default_value='/rgbd/camera_info'),
         arg('rgb_topic', default_value='/rgbd/image', description='colour image registered to depth_topic'),
@@ -205,6 +225,9 @@ def generate_launch_description():
             description='/odom_icp or /odom_visual with rtabmap odom_source:=icp|visual'),
         arg('yolo', default_value='false',
             description='true: the global costmap takes /yolo/grid (the cac_yolo detector must run, '
+                        'or the planner refuses every goal)'),
+        arg('boulder_fill', default_value='false',
+            description='true: the global costmap takes /boulder/grid (scripts/boulder_fill.py must run, '
                         'or the planner refuses every goal)'),
         OpaqueFunction(function=launch_setup),
     ])

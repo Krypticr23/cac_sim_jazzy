@@ -80,7 +80,9 @@ def generate_launch_description():
                  ' gate_stroke:=', LaunchConfiguration('gate_stroke'),
                  ' gate_jambs:=', LaunchConfiguration('gate_jambs'),
                  ' gate_open_top:=', LaunchConfiguration('gate_open_top'),
-                 ' arm:=', LaunchConfiguration('arm')]),
+                 ' arm:=', LaunchConfiguration('arm'),
+                 ' arm_mass_scale:=', LaunchConfiguration('arm_mass_scale'),
+                 ' servo_torque_kgcm:=', LaunchConfiguration('servo_torque_kgcm')]),
         value_type=str)
 
     # gui:=false has to select a different command line, not just a different
@@ -178,6 +180,12 @@ def generate_launch_description():
             '/arm/lift_cmd@std_msgs/msg/Float64]gz.msgs.Double',
             # Rear hopper gate, radians, 0 shut; see loader_mission.py.
             '/hopper/gate_cmd@std_msgs/msg/Float64]gz.msgs.Double',
+            # cac_bot arm:=servo: the four arm servos, radians, ROS -> Gazebo
+            # (bot_arm servo_driver backend:=gazebo publishes them).
+            '/arm/arm_yaw/cmd@std_msgs/msg/Float64]gz.msgs.Double',
+            '/arm/arm_shoulder/cmd@std_msgs/msg/Float64]gz.msgs.Double',
+            '/arm/arm_elbow/cmd@std_msgs/msg/Float64]gz.msgs.Double',
+            '/arm/arm_wrist/cmd@std_msgs/msg/Float64]gz.msgs.Double',
         ],
         remappings=[
             # Ground truth pose, for evaluation only. Never let your autonomy
@@ -255,7 +263,12 @@ def generate_launch_description():
         DeclareLaunchArgument('gate_jambs', default_value='true'),
         DeclareLaunchArgument('gate_open_top', default_value='152.1'),
         DeclareLaunchArgument('arm', default_value='true',
-                              description='cac_bot: false = no loader arm or gate (chassis + sensors)'),
+                              description='cac_bot: false = no loader arm or gate (chassis + sensors); '
+                                          'servo = the 4-servo arm (BOT_URDF, 2026-12-20)'),
+        DeclareLaunchArgument('arm_mass_scale', default_value='0.35',
+                              description='arm:=servo: link mass = CAD x this'),
+        DeclareLaunchArgument('servo_torque_kgcm', default_value='60',
+                              description='arm:=servo: servo torque limit'),
         resource_path,
         gazebo_gui,
         gazebo_headless,

@@ -33,6 +33,7 @@ import time
 import rclpy
 from rclpy.node import Node
 from rclpy.time import Time
+from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from tf2_msgs.msg import TFMessage
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -43,6 +44,15 @@ import loader_mission as L      # noqa: E402
 
 WHEELS = [(0.1457, 0.2087), (0.1457, -0.2177), (-0.1543, 0.2087), (-0.1543, -0.2177)]
 BODY = (0.50, -0.25, 0.27)       # front, rear, half-width from base_footprint (arm folded)
+CUBE_CM3 = 1000                  # spawn_cubes --size 0.10; arm:=servo uses 0.05
+# arm:=servo: the arm is a box on the FRONT RIGHT only (bot_arm FK, carry/stow x 0.13..0.444,
+# lift x -0.02..0.24, all y -0.36..-0.06), so it is its own box, not a wider body: one
+# symmetric 0.37 half-width put the REAR corners 0.10 m out too and scored two boulder
+# contacts the rover never made (2026-12-20, random 3, backing off the berm). Counted only
+# while the arm is OUT: tucked (arm_yaw > 110 deg, the driving pose) it is inside the
+# chassis width. (front, rear, y_min, y_max)
+EXTRA = []
+ARM = {'out': True}           # from /joint_states; out until told otherwise
 # drive_only:=true runs have no arm: the front is the chassis nose (launch arg nose,
 # 0.24 = the arm-pivot lugs). Scored with the folded arm's 0.50 they showed contacts
 # the arm-free body never made (2026-12-19, random 42: nose 16 cm off the boulder).
@@ -64,18 +74,23 @@ def to_body(pose, px, py):
 
 
 def body_dist(pose, px, py):
-    """Distance from point (arena) to the rover's body rectangle; 0 inside."""
+    """Distance from point (arena) to the rover's body rectangle (and EXTRA boxes); 0 inside."""
     bx, by = to_body(pose, px, py)
     dx = max(BODY[1] - bx, 0.0, bx - BODY[0])
     dy = max(abs(by) - BODY[2], 0.0)
-    return math.hypot(dx, dy)
+    d = math.hypot(dx, dy)
+    for f, r, y0, y1 in (EXTRA if ARM['out'] else []):
+        d = min(d, math.hypot(max(r - bx, 0.0, bx - f), max(y0 - by, 0.0, by - y1)))
+    return d
 
 
 def corners(pose):
     x, y, th = pose
     c, s = math.cos(th), math.sin(th)
-    return [(x + c * fx - s * fy, y + s * fx + c * fy)
-            for fx, fy in ((BODY[0], BODY[2]), (BODY[0], -BODY[2]), (BODY[1], BODY[2]), (BODY[1], -BODY[2]))]
+    pts = [(BODY[0], BODY[2]), (BODY[0], -BODY[2]), (BODY[1], BODY[2]), (BODY[1], -BODY[2])]
+    for f, r, y0, y1 in (EXTRA if ARM['out'] else []):
+        pts += [(f, y0), (f, y1), (r, y0), (r, y1)]
+    return [(x + c * fx - s * fy, y + s * fx + c * fy) for fx, fy in pts]
 
 
 class Referee(Node):
@@ -89,6 +104,7 @@ class Referee(Node):
         self.tfl = TransformListener(self.tf, self)
         self.create_subscription(TFMessage, '/ground_truth/pose', self.on_gt, 10)
         self.create_subscription(String, '/mission/status', self.on_status, 10)
+        self.create_subscription(JointState, '/joint_states', self.on_js, 10)
         self.samples = []
         self.active = {'wall': False, 'boulder': {}, 'crater': {}}
         self.counts = {'wall': 0, 'boulder': 0, 'crater': 0}
@@ -103,6 +119,10 @@ class Referee(Node):
             if t.child_frame_id == 'cac_rover':
                 ax, ay = A.to_arena(t.transform.translation.x, t.transform.translation.y)
                 self.gt = (ax, ay, yaw_q(t.transform.rotation))
+
+    def on_js(self, m):
+        if 'arm_yaw' in m.name:
+            ARM['out'] = m.position[m.name.index('arm_yaw')] < math.radians(110)
 
     def on_status(self, m):
         self.status = json.loads(m.data)
@@ -174,6 +194,13 @@ def main():
     if str(la.get('drive_only', 'false')).lower() == 'true':
         BODY = (float(la.get('nose', 0.24)), BODY[1], BODY[2])
         print(f'evaluate_run: drive-only body, front {BODY[0]:.2f} m', flush=True)
+    global CUBE_CM3
+    if la.get('arm') == 'servo':
+        # chassis + the arm's box on the front right (see EXTRA); its pile is 5 cm cubes
+        BODY, CUBE_CM3 = (0.26, BODY[1], BODY[2]), 125
+        EXTRA.append((0.46, -0.05, -0.37, -0.05))
+        print('evaluate_run: servo-arm body: chassis front 0.26, half-width 0.27, + arm box '
+              'x -0.05..0.46 y -0.37..-0.05 while the arm is out (not tucked); 125 cm3 cubes', flush=True)
     L.use_model('cac_bot', 'front')
     rclpy.init()
     n = Referee(layout)
@@ -207,7 +234,7 @@ def main():
     res = {
         'preset': layout['preset'], 'seed': layout['seed'],
         'final_state': n.status.get('state'), 'mission_time_s': n.status.get('t'),
-        'cycles': cycles, 'berm_cubes': berm, 'berm_cm3': berm * 1000, 'cubes_in_hopper': in_hopper,
+        'cycles': cycles, 'berm_cubes': berm, 'berm_cm3': berm * CUBE_CM3, 'cubes_in_hopper': in_hopper,
         'wall_events': n.counts['wall'], 'boulder_events': n.counts['boulder'],
         'crater_events': n.counts['crater'], 'rule_events': n.event_log,
         'loc_err_mean': round(sum(errs) / len(errs), 3) if errs else None,

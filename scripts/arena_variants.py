@@ -36,7 +36,8 @@ the footprint inside it, clear of the marker plates, heading N, S, E or W.
 
 Every layout must be PASSABLE for cac_bot: a grid search with the rover's
 half-width plus a margin must reach the excavation zone and the construction
-zone from the start. An impassable draw is redrawn (attempt k uses seed
+zone from the start, and so must the rover's BOX turning no tighter than
+0.40 m with 0.10 m to spare (drivable(), since 2026-12-21). An impassable draw is redrawn (attempt k uses seed
 * 1000 + k), because an unwinnable arena tests nothing.
 """
 
@@ -47,6 +48,8 @@ import os
 import random
 import sys
 from collections import deque
+
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -278,6 +281,97 @@ def passable(craters, boulders, start, res=0.05):
     return reach_exc and reach_con
 
 
+# The disc test above treats the rover as something that can turn on the spot.
+# It cannot: it is a ~0.75 x 0.56 m box (servo bot, arm tucked: +0.44 / -0.24,
+# +-0.28; cac_bot with the bucket folded reaches +0.50 / -0.25) that turns no
+# tighter than 0.40 m (the Nav2 Hybrid-A* minimum). 2026-12-21: slalom seed 2
+# passed the disc test, but its first two rows were 1.16 m apart edge to edge,
+# so the rover had to turn 90 deg and run 2 m south between them with ~0.3 m to
+# spare. drivable() searches that box with that turn, with a margin.
+DRIVE_FRONT, DRIVE_REAR, DRIVE_HALF_W = 0.50, 0.25, 0.28
+DRIVE_TURN_R = 0.40
+DRIVE_MARGIN = 0.10        # beyond the box. Checked: slalom 2 clears 0.20, slalom 1 0.15,
+                           # dense 2 0.10 (fails 0.15) and all three were driven in the sim.
+                           # The 0.10 m lattice is a few cm stricter than the exact geometry.
+DRIVE_RES, DRIVE_HEADINGS = 0.10, 16
+
+
+def _box_dist(px, py, yaw, ox, oy, front, rear, half):
+    """Distance from point(s) (ox, oy) to the rover box at (px, py, yaw); 0 inside."""
+    c, s = np.cos(yaw), np.sin(yaw)
+    dx, dy = ox - px, oy - py
+    lx, ly = c * dx + s * dy, -s * dx + c * dy
+    ex = np.maximum(np.maximum(lx - front, -rear - lx), 0.0)
+    ey = np.maximum(np.abs(ly) - half, 0.0)
+    return np.hypot(ex, ey)
+
+
+def drivable(craters, boulders, start, margin=DRIVE_MARGIN, front=DRIVE_FRONT, rear=DRIVE_REAR,
+             half=DRIVE_HALF_W, turn_r=DRIVE_TURN_R, res=DRIVE_RES, nh=DRIVE_HEADINGS):
+    """Lattice search over (x, y, heading) for the rover BOX: straight steps and
+    arcs of radius turn_r, forward and reverse (Reeds-Shepp, as the planner).
+    Every pose (and each step's midpoint) keeps `margin` from boulders and craters
+    and stays inside the arena. True if, from the start pose, the box reaches the
+    excavation zone's west edge AND the construction zone (moves are reversible,
+    so the way back is the way out)."""
+    nx, ny = int(round(A.ARENA_X / res)), int(round(A.ARENA_Y / res))
+    obs = [(x, y, r) for x, y, r, *_ in craters] + [tuple(b[:3]) for b in boulders]
+    X, Y = np.meshgrid((np.arange(nx) + 0.5) * res, (np.arange(ny) + 0.5) * res, indexing='ij')
+
+    def free_at(x, y, yaw):
+        ok = np.ones(np.shape(x), bool)
+        for ox, oy, r in obs:
+            ok &= _box_dist(x, y, yaw, ox, oy, front, rear, half) > r + margin
+        c, s = np.cos(yaw), np.sin(yaw)
+        for fx, fy in ((front, half), (front, -half), (-rear, -half), (-rear, half)):
+            cx, cy = x + c * fx - s * fy, y + s * fx + c * fy
+            ok &= (cx > 0) & (cx < A.ARENA_X) & (cy > 0) & (cy < A.ARENA_Y)
+        return ok
+
+    yaws = [2 * math.pi * h / nh for h in range(nh)]
+    free = np.stack([free_at(X, Y, yw) for yw in yaws], axis=2)
+    dth = 2 * math.pi / nh
+    arc = turn_r * dth                       # step length for one heading increment
+    moves = []                               # (dx, dy in rover frame, dheading, mid (dx, dy, dth))
+    for d in (1, -1):
+        moves.append((d * arc, 0.0, 0, (d * arc / 2, 0.0, 0.0)))
+        for t in (1, -1):                    # steer left / right
+            # along the circle centred (0, t * turn_r) in the rover frame: forward
+            # turns the heading by t * dth, reverse by -t * dth
+            mx, my = turn_r * math.sin(dth), t * turn_r * (1 - math.cos(dth))
+            hx, hy = turn_r * math.sin(dth / 2), t * turn_r * (1 - math.cos(dth / 2))
+            moves.append((d * mx, my, d * t, (d * hx, hy, d * t * dth / 2)))
+
+    def cell(x, y):
+        return int(math.floor(x / res)), int(math.floor(y / res))
+
+    sh = int(round(start[2] / dth)) % nh
+    si, sj = cell(start[0], start[1])
+    if not (0 <= si < nx and 0 <= sj < ny) or not free_at(start[0], start[1], start[2]):
+        return False
+    seen = np.zeros((nx, ny, nh), bool)
+    seen[si, sj, sh] = True
+    q = deque([(si, sj, sh)])
+    while q:
+        i, j, h = q.popleft()
+        x, y, yw = (i + 0.5) * res, (j + 0.5) * res, yaws[h]
+        c, s = math.cos(yw), math.sin(yw)
+        for mx, my, dh, (hx, hy, hth) in moves:
+            a, b = cell(x + c * mx - s * my, y + s * mx + c * my)
+            h2 = (h + dh) % nh
+            if not (0 <= a < nx and 0 <= b < ny) or seen[a, b, h2] or not free[a, b, h2]:
+                continue
+            if not free_at(x + c * hx - s * hy, y + s * hx + c * hy, yw + hth):
+                continue
+            seen[a, b, h2] = True
+            q.append((a, b, h2))
+    reach = seen.any(axis=2)
+    reach_exc = reach[int((A.EXCAVATION_X0 - 0.6) / res):, :].any()   # the pile look-out line
+    c = A.CONSTRUCTION
+    reach_con = reach[int(c[0] / res):int(c[1] / res), int(c[2] / res):int(c[3] / res)].any()
+    return bool(reach_exc and reach_con)
+
+
 def make_variant(preset, seed, out_dir, build=True):
     """Draw a passable layout + start, write world.sdf, terrain.png, layout.json
     into out_dir. Returns the layout dict."""
@@ -292,7 +386,10 @@ def make_variant(preset, seed, out_dir, build=True):
         # the diagram itself draws only two obstacle-zone craters; it is kept as drawn
         counts_ok = preset == 'schematic' or (n_obs_b >= 3 and n_obs_c >= 3)
         pile = draw_pile(rng, craters, boulders, preset)
-        if counts_ok and pile and passable(craters, boulders, start):
+        # the disc test is cheap and rejects the hopeless draws; the box test
+        # (drivable, ~5 s) is the real one
+        if counts_ok and pile and passable(craters, boulders, start) \
+                and drivable(craters, boulders, start):
             break
     else:
         raise RuntimeError(f'{preset} seed {seed}: no passable draw in 50 attempts')

@@ -56,6 +56,20 @@ ON THE REAL ROVER (launch/rover_autonomy.launch.py, Jetson)
                    the unload stop leaves --berm-gap between nose and the berm
                    target's near (east) edge, so it never drives onto the berm.
                    No arm or gate topics are published.
+    --arm servo    the 4-servo arm robot (BOT_URDF 2026-12-20; cac_bot arm:=servo,
+                   launch/autonomy.launch.py arm:=servo). Arm moves are bot_arm
+                   pose names sent to its servo_driver on /arm/pose, the same
+                   as on the real robot, routed only along moves its collision
+                   check passes (SERVO_ROUTES). Per scoop: carry, dig (collector
+                   floor 15 mm under grade), push, curl, raise, carry, then the
+                   over-the-shoulder dump: lift, pour, lift, carry, IN PLACE
+                   (the arm is clear of the pile), --curls times per stop,
+                   each pushing --curl-step further, then back off. The collector
+                   is on the right front corner, so the rover drives the lane
+                   offset by its y; reach and lane offset come from bot_arm's FK.
+                   It DRIVES TUCKED (bot_arm pose tuck: inside the chassis
+                   width; Nav2 footprint cac_bot_servo) and unloads with the arm
+                   in lift (tuck is in the gate's stream).
     --pile X,Y     skip the pile search: the west face at arena x X, lane y Y
                    (when no pile is built yet, or to test the legs alone)
 """
@@ -75,12 +89,15 @@ import rclpy.executors
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
 from nav2_msgs.srv import GetCostmap
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import PointCloud2
-from std_msgs.msg import String
+from std_msgs.msg import Bool, Float64, String
+from std_srvs.srv import Empty
 from tf2_ros import Buffer, TransformException, TransformListener
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -89,6 +106,58 @@ import competition_mission as CM        # noqa: E402  (unload constants, gate_re
 import loader_mission as L              # noqa: E402
 import crater_detector as CD     # noqa: E402  (cloud_frame)
 from loader_mission import clamp, wrap  # noqa: E402
+
+# --arm servo: bot_arm pose moves its servo_driver accepts (path-checked against
+# the chassis, the ground and the arm itself; servo_dig_demo.py drove all of them).
+# Others are refused (stow -> dig drags the teeth, stow -> carry hits the arm), so
+# arm_to() goes the shortest way through these. dig -> carry goes through curl
+# (wrist up in place: the floor comes up under the load) and raise: the scoop.
+SERVO_ROUTES = {'stow': ['lift'], 'lift': ['carry', 'pour', 'stow', 'tuck'], 'carry': ['dig', 'lift', 'tuck'],
+                'dig': ['curl'], 'curl': ['raise'], 'raise': ['carry'], 'pour': ['lift'],
+                'tuck': ['carry', 'lift', 'stow']}
+
+
+def servo_route(a, b):
+    """Pose names from a (exclusive) to b, or None."""
+    prev, todo = {a: None}, [a]
+    while todo:
+        n = todo.pop(0)
+        if n == b:
+            out = []
+            while n != a:
+                out.append(n)
+                n = prev[n]
+            return out[::-1]
+        for m in SERVO_ROUTES.get(n, []):
+            if m not in prev:
+                prev[m] = n
+                todo.append(m)
+    return None
+
+
+def servo_geometry():
+    """(reach, length, lane_off, front): collector back wall and teeth ahead of
+    base_footprint in the dig pose (reach, teeth - back wall), its centre's y (the
+    rover drives lane - lane_off), and the arm's front-most x tucked (driving), from
+    bot_arm's model (its URDF and servos.yaml poses)."""
+    from ament_index_python.packages import get_package_prefix, get_package_share_directory
+    sys.path.insert(0, os.path.join(get_package_prefix('bot_arm'), 'lib', 'bot_arm'))
+    import arm_model                    # noqa: E402
+    import servo_lib                    # noqa: E402
+    share = get_package_share_directory('bot_arm')
+    m = arm_model.ArmModel(os.path.join(share, 'urdf', 'bot.urdf'), os.path.join(share, 'meshes'))
+    poses = servo_lib.load_config()['poses']
+
+    def fp(T, p):                       # collector frame point -> base_footprint (CAD +y forward)
+        x, y, z = (T @ np.array([*p, 1.0]))[:3]
+        return y, -x, z + 0.15
+    Ts = m.fk({j: math.radians(float(v)) for j, v in poses['dig'].items()})
+    back = fp(Ts['collector_1'], (0.031, -0.0265, -0.040))    # tray: back wall, mid-width
+    teeth = fp(Ts['collector_1'], (0.121, -0.0265, -0.029))
+    Tc = m.fk({j: math.radians(float(v)) for j, v in poses['tuck'].items()})
+    front = max(float(np.max(m._transform(Tc[ln], p)[:, 1])) for ln, p in m.arm_pts.items())
+    return back[0], teeth[0] - back[0], back[1], front
+
 
 # the colour cloud nav.launch.py makes for the pile finder (decimation 2)
 CLOUD_TOPIC = '/nav/rgb_cloud_fine'
@@ -235,9 +304,28 @@ class PileFinder:
 class AutoLoader(L.Loader):
     """The Loader, seeing itself through TF (arena frame) and travelling with Nav2."""
 
-    def __init__(self, sim_time=True, drive_only=False):
+    def __init__(self, sim_time=True, drive_only=False, servo=False):
         super().__init__(sim_time)
         self.drive_only = drive_only
+        self.servo = servo
+        # arm "angles" dig() and the carry use: lift radians (CAD arm) or bot_arm pose names
+        # servo: drive TUCKED (inside the chassis width), look at and work the pile in carry
+        self.TRAVEL, self.CARRY = (('tuck', 'carry') if servo else (L.TRAVEL_Q, L.CARRY_Q))
+        self.LOOK = self.CARRY if servo else self.TRAVEL
+        self.bucket_len = None if servo else (L.bucket_length() if not drive_only else None)
+        self.lane_off = 0.0
+        self.curls, self.curl_step = 1, 0.05     # servo: curl-dumps per dig stop, m further each
+        if servo:
+            self.destroy_publisher(self.lift_pub)       # no lift joint: the servos go via bot_arm
+            self.q = 'stow'                             # the sim's controllers start the arm there
+            self.arm_status = {}
+            self.pose_pub = self.create_publisher(String, '/arm/pose', 10)
+            self.create_subscription(String, '/arm/status', self.on_arm_status, 10)
+            from ament_index_python.packages import get_package_prefix
+            sys.path.insert(0, os.path.join(get_package_prefix('bot_arm'), 'lib', 'bot_arm'))
+            import servo_lib            # noqa: E402
+            self.servo_poses = {k: {j: float(v) for j, v in p.items()}
+                                for k, p in servo_lib.load_config()['poses'].items()}
         if drive_only:
             # nothing on the link takes arm or gate setpoints: drop Loader's 20 Hz re-send
             for t in list(self.timers):
@@ -257,7 +345,13 @@ class AutoLoader(L.Loader):
         self.tfl = TransformListener(self.tf, self, spin_thread=False)
         self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose')
         self.costmap_cli = self.create_client(GetCostmap, '/global_costmap/get_costmap')
+        self.planner_params = self.create_client(SetParameters, '/planner_server/set_parameters')
         self.status_pub = self.create_publisher(String, '/mission/status', 10)
+        self.slam_pause = self.create_client(Empty, '/rtabmap/pause')
+        self.slam_resume = self.create_client(Empty, '/rtabmap/resume')
+        self.crater_pause = self.create_publisher(
+            Bool, '/crater/pause', QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                              durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.loc_status = {}
         self.create_subscription(String, '/localization/status', self.on_loc, 10)
         # safety_monitor.py: stuck (wheels spinning / stalled), tilt, localisation jumps
@@ -327,12 +421,29 @@ class AutoLoader(L.Loader):
             return None
         x, y, th = self.pose
         c, s_ = math.cos(th), math.sin(th)
+        # Sides too, for a body with parts sticking out (SIDE_PROBES: the servo arm on the
+        # front right, the chassis flanks). A point counts only where it is NOT already on a
+        # lethal cell at d 0: the collector backs out of the pile it is in. 2026-12-20,
+        # random 3: the back-off after unloading swept the arm 0.10 m into a boulder beside it.
+        side = [(bx, by) for bx, by in (self.SIDE_PROBES if self.side_probes_on else [])
+                if not lethal(x + c * bx - s_ * by, y + s_ * bx + c * by)]
         for d in np.arange(0.0, max_d + 1e-6, 0.05):
             bx = self.REAR - 0.05 - d               # body x of the probe line, behind the rear
             for fy in np.linspace(-self.HALF_W, self.HALF_W, 7):
                 if lethal(x + c * bx - s_ * fy, y + s_ * bx + c * fy):
+                    self.blocked_at = (x + c * bx - s_ * fy, y + s_ * bx + c * fy, 'rear')
+                    return max(0.0, d - 0.10)
+            for px, py in side:
+                if lethal(x + c * (px - d) - s_ * py, y + s_ * (px - d) + c * py):
+                    self.blocked_at = (x + c * (px - d) - s_ * py, y + s_ * (px - d) + c * py, f'side ({px:.2f}, {py:.2f})')
                     return max(0.0, d - 0.10)
         return max_d
+
+    SIDE_PROBES = []    # (x, y) body points checked along a reverse; main() fills them for --arm servo
+    # Off at the pile: backing out of it, the flanks and the arm side lie in its spread
+    # cubes, lethal cells the raised arm and the wheels clear (2026-12-20, crater_route 2 and
+    # schematic 3 refused every back-off from the dig). dig() turns them off, the carry on.
+    side_probes_on = True
 
     # the referee's body box (evaluate_run.BODY: front, rear, half-width), + a margin
     BODY_F, BODY_R, BODY_HW, SWEEP_MARGIN = 0.50, -0.25, 0.27, 0.08
@@ -372,24 +483,25 @@ class AutoLoader(L.Loader):
                     return False
         return True
 
-    def clear_goal(self, x, y, yaw, lethal=None, reach=0.8):
+    def clear_goal(self, x, y, yaw, lethal=None, reach=0.8, cands=None, margin=None):
         """(x, y), or the nearest pose within `reach` m (same heading, inside the arena)
         whose body box is clear (spot_clear). None if no such pose. The costmap not
         being available leaves the goal as it is. 2026-12-19, random 42: the first pile
         look-out (6.90, 2.50) put the rover's side 0.0 m from boulder 5 (6.98, 2.29), and
         Nav2 rubbed past it chasing a goal the body could not reach."""
         lethal = lethal or self.lethal_probe()
-        if lethal is None or self.spot_clear(x, y, yaw, lethal):
+        if lethal is None or self.spot_clear(x, y, yaw, lethal, margin):
             return x, y
-        cands = sorted(((dx, dy) for dx in np.arange(-reach, reach + 1e-6, 0.1)
-                        for dy in np.arange(-reach, reach + 1e-6, 0.1)
-                        if 0 < math.hypot(dx, dy) <= reach + 1e-6),
-                       key=lambda d: math.hypot(*d))
+        if cands is None:
+            cands = sorted(((dx, dy) for dx in np.arange(-reach, reach + 1e-6, 0.1)
+                            for dy in np.arange(-reach, reach + 1e-6, 0.1)
+                            if 0 < math.hypot(dx, dy) <= reach + 1e-6),
+                           key=lambda d: math.hypot(*d))
         for dx, dy in cands:
             gx, gy = x + dx, y + dy
             if not (0.5 <= gx <= A.ARENA_X - 0.5 and 0.5 <= gy <= A.ARENA_Y - 0.5):
                 continue
-            if self.spot_clear(gx, gy, yaw, lethal):
+            if self.spot_clear(gx, gy, yaw, lethal, margin):
                 return float(gx), float(gy)
         return None
 
@@ -408,8 +520,10 @@ class AutoLoader(L.Loader):
                 return 'edge'
             free = self.free_behind()
             if free is not None and free < 0.03:
+                b = getattr(self, 'blocked_at', None)
                 self.event('safety', f'no reverse at ({self.pose[0]:.2f}, {self.pose[1]:.2f}): '
-                                     f'obstacle right behind')
+                                     f'obstacle right behind'
+                                     + (f' (lethal cell at ({b[0]:.2f}, {b[1]:.2f}), {b[2]} probe)' if b else ''))
                 return 'obstacle'
             x0, y0 = self.pose[0], self.pose[1]
             done = until
@@ -437,17 +551,95 @@ class AutoLoader(L.Loader):
         r = super().straight(v, lane_y, until, timeout=timeout, stall=stall, heading=heading)
         return why.get('r', r)
 
+    def send_arm(self):
+        if getattr(self, 'servo', False):            # the gate only; the servos go via bot_arm
+            self.gate_pub.publish(Float64(data=self.gate))
+            return
+        super().send_arm()
+
+    def on_arm_status(self, m):
+        self.arm_status = json.loads(m.data)
+
     def arm_to(self, q, secs):
         if self.drive_only:         # no arm on the link: nothing to wait for
             self.q = q
             return
+        if self.servo:
+            return self.servo_to(q)
         super().arm_to(q, secs)
+
+    def servo_to(self, name, timeout=40.0):
+        """bot_arm pose `name`, through SERVO_ROUTES, each hop sent to servo_driver
+        and waited for until the measured angles are within 4 deg. False if a move
+        is refused or a hop times out (the arm stays where it got to)."""
+        if name == self.q:
+            return True
+        hops = servo_route(self.q, name)
+        if hops is None:
+            self.event('arm', f'no checked route {self.q} -> {name}')
+            return False
+        for hop in hops:
+            want = self.servo_poses[hop]
+            t0, sent, ok = self.now(), -1e9, False
+            # dig: the collector comes to rest ON the material, short of the pose (it is a
+            # floor-on-grade pose): that is the dig, not a fault. 2026-12-20: curl 2 sat
+            # 12 deg up on the pile and the full 40 s went by waiting.
+            limit = 8.0 if hop == 'dig' else timeout
+            while self.now() - t0 < limit:
+                st = self.arm_status
+                tgt, meas = st.get('target', {}), st.get('measured', {})
+                at_tgt = all(abs(tgt.get(j, 1e9) - v) < 0.5 for j, v in want.items())
+                if not at_tgt and self.now() - sent > 1.0:
+                    self.pose_pub.publish(String(data=hop))       # resend until accepted
+                    sent = self.now()
+                if f'pose {hop}:' in st.get('error', '') and sent > t0:
+                    self.event('arm', f'{self.q} -> {hop} refused: {st["error"]}')
+                    return False
+                if at_tgt and all(abs(meas.get(j, 1e9) - v) < 4.0 for j, v in want.items()):
+                    ok = True
+                    break
+                time.sleep(0.05)
+            if not ok and hop == 'dig':
+                self.event('arm', f'dig: collector resting on material at shoulder '
+                                  f'{st.get("measured", {}).get("arm_shoulder")} deg')
+            elif not ok:
+                self.event('arm', f'{self.q} -> {hop}: not reached in {limit:.0f} s '
+                                  f'(measured {st.get("measured")})')
+            self.q = hop
+            self.sleep(0.3)
+        return True
 
     def dump(self):
         if self.drive_only:
             self.event('dig', 'drive-only: no dump')
             return
+        if self.servo:
+            # over the shoulder: teeth up over the hopper, roll upside down, back
+            for p in ('lift', 'pour'):
+                self.arm_to(p, 0)
+            self.sleep(2.0)
+            for p in ('lift', 'carry'):
+                self.arm_to(p, 0)
+            return
         super().dump()
+
+    def slam(self, run):
+        """Pause / resume RTAB-Map (its map -> odom stays published while paused), and
+        the crater detector with it (crater_detector.py /crater/pause)."""
+        self.crater_pause.publish(Bool(data=not run))
+        cli = self.slam_resume if run else self.slam_pause
+        if not cli.wait_for_service(timeout_sec=2.0):
+            self.event('slam', f'/rtabmap/{"resume" if run else "pause"} not available')
+            return
+        fut = cli.call_async(Empty.Request())
+        t0 = time.monotonic()
+        while not fut.done() and time.monotonic() - t0 < 3.0:
+            time.sleep(0.02)
+        self.event('slam', 'mapping resumed' if run else 'mapping paused for the dig')
+
+    def jumps(self):
+        """Localisation jumps so far (safety_monitor's map + anchor jump counts)."""
+        return self.safety.get('map_jumps', 0) + self.safety.get('anchor_jumps', 0)
 
     def on_loc(self, m):
         self.loc_status = json.loads(m.data)
@@ -507,12 +699,47 @@ class AutoLoader(L.Loader):
             'events': self.events[-40:]})))
 
     # ------------------------------------------------------------------ nav
-    def nav_to(self, x, y, yaw, timeout=150.0, tries=3, adjust=False):
+    def set_allow_unknown(self, on):
+        """Smac's allow_unknown at run time (it takes it as a dynamic parameter). True if set."""
+        if not self.planner_params.wait_for_service(timeout_sec=2.0):
+            return False
+        req = SetParameters.Request()
+        req.parameters = [Parameter(name='GridBased.allow_unknown', value=ParameterValue(
+            type=ParameterType.PARAMETER_BOOL, bool_value=bool(on)))]
+        fut = self.planner_params.call_async(req)
+        t0 = time.monotonic()
+        while not fut.done() and time.monotonic() - t0 < 3.0:
+            time.sleep(0.02)
+        ok = fut.done() and fut.result() is not None and all(r.successful for r in fut.result().results)
+        if not ok:
+            self.event('nav', f'could not set planner allow_unknown {on}')
+        return ok
+
+    def nav_to(self, x, y, yaw, timeout=150.0, tries=3, adjust=False, known_only=False, near=0.25,
+               margin=None):
+        """nav_to_ (below). known_only=True plans over MAPPED cells only (Smac allow_unknown
+        off) and falls back to crossing unknown ground if no such path exists. For the carry
+        back to the berm, whose way out has been driven: a shortcut over unseen ground ends in
+        dead ends found late (2026-12-20 servo runs, slalom/dense)."""
+        if not known_only or not self.set_allow_unknown(False):
+            return self.nav_to_(x, y, yaw, timeout, tries, adjust, near=near, margin=margin)
+        try:
+            self.event('nav', f'to ({x:.2f}, {y:.2f}) over mapped ground only')
+            if self.nav_to_(x, y, yaw, timeout, 1, adjust, plan_fail_quits=True, near=near, margin=margin):
+                return True
+            self.event('nav', 'no path over mapped ground: allowing unknown cells again')
+        finally:
+            self.set_allow_unknown(True)
+        return self.nav_to_(x, y, yaw, timeout, tries, adjust, near=near, margin=margin)
+
+    def nav_to_(self, x, y, yaw, timeout=150.0, tries=3, adjust=False, plan_fail_quits=False,
+                near=0.25, margin=None):
         """Nav2 to the base_footprint pose (x, y, yaw) in the arena. The goal is
         sent in map (Nav2's global frame) as the pivot_link pose, which is what
         Nav2 steers. Returns True on success.
 
-        adjust=True, for goals that only need to be NEAR a spot (the pile look-outs):
+        adjust=True (or a list of (dx, dy) offsets to try, nearest-preferred first),
+        for goals that only need to be NEAR a spot (the pile look-outs, the berm approach):
         a goal whose body box would touch a mapped obstacle moves to the nearest clear
         pose (clear_goal), before sending and again whenever the map changes under it
         on the way (obstacles near the goal are often only mapped on the approach)."""
@@ -523,10 +750,10 @@ class AutoLoader(L.Loader):
         x0, y0 = x, y
         while k < tries:
             if adjust:
-                g2 = self.clear_goal(x0, y0, yaw)
+                g2 = self.clear_goal(x0, y0, yaw, cands=None if adjust is True else adjust, margin=margin)
                 if g2 is None:
                     self.event('nav', f'goal ({x0:.2f}, {y0:.2f}) blocked by mapped obstacles, '
-                                      f'no clear pose within 0.8 m')
+                                      f'no clear pose nearby')
                     return False
                 if math.hypot(g2[0] - x, g2[1] - y) > 1e-3:
                     self.event('nav', f'goal ({x0:.2f}, {y0:.2f}) too close to a mapped obstacle: '
@@ -565,7 +792,7 @@ class AutoLoader(L.Loader):
                 if adjust and moves < 4 and self.now() - t_check > 2.0:
                     t_check = self.now()
                     lethal = self.lethal_probe()
-                    if lethal is not None and not self.spot_clear(x, y, yaw, lethal):
+                    if lethal is not None and not self.spot_clear(x, y, yaw, lethal, margin):
                         gh.cancel_goal_async()
                         tripped = 'retarget'
                         break
@@ -587,7 +814,9 @@ class AutoLoader(L.Loader):
                 # controller (no turning in place) can take minutes to settle;
                 # every caller aligns the heading itself next. 2026-12-13,
                 # schematic seed 1: 175 s dithering 0.2 m from the berm approach.
-                if math.hypot(self.pose[0] - x, self.pose[1] - y) < 0.25:
+                # near: how close counts (0.25 m default; the pile look-outs only need
+                # a view and take more, 2026-12-21 slalom 1: stalled 0.35 m short)
+                if math.hypot(self.pose[0] - x, self.pose[1] - y) < near:
                     t_near = t_near or self.now()
                     if self.now() - t_near > 3.0:
                         gh.cancel_goal_async()
@@ -596,6 +825,14 @@ class AutoLoader(L.Loader):
                 else:
                     t_near = None
                 time.sleep(0.1)
+            if not rf.done():
+                # a goal just cancelled: let Nav2 finish it before the next one goes out.
+                # 2026-12-20, dense 2: a retarget sent the new goal while bt_navigator was
+                # still aborting the old one, and its result came back 0.15 s later as a
+                # failure with error code 0, ending the look-out.
+                tc = time.monotonic()
+                while not rf.done() and time.monotonic() - tc < 5.0:
+                    time.sleep(0.05)
             if tripped == 'retarget':
                 moves += 1
                 continue            # the top of the loop finds the new clear pose
@@ -631,6 +868,8 @@ class AutoLoader(L.Loader):
             code = getattr(res.result, 'error_code', 0) if res is not None else -1
             self.event('nav', f'attempt {k + 1} to ({x:.2f}, {y:.2f}) failed: '
                               f'{NAV_ERRORS.get(code, code)}')
+            if plan_fail_quits and 200 <= code < 300:
+                return False        # a planner failure: the caller may plan differently
             k += 1
             if k == 1:
                 # Face the goal first: Smac (Reeds-Shepp, r 0.6 m) cannot turn the rover
@@ -716,6 +955,7 @@ def anchor(node, log, timeout=90.0):
 # across the middle and 1.1 m either side of it
 LOOK_X = A.EXCAVATION_X0 - 0.6
 LOOK_YS = (A.ARENA_Y / 2, A.ARENA_Y / 2 + 1.1, A.ARENA_Y / 2 - 1.1)
+LOOK_NEAR = 0.8        # m: a look-out leg that failed this close still looks (find_pile)
 
 
 def find_pile(node, log, ys=LOOK_YS):
@@ -723,11 +963,17 @@ def find_pile(node, log, ys=LOOK_YS):
     finder = PileFinder(node)
     for y in ys:
         node.face(LOOK_X, y)        # out of whatever pocket the anchor search turned into
-        # one try, capped: a look-out that Nav2 cannot reach first time rarely
-        # becomes reachable, and three tries cost ~120 s (2026-12-14, oversize and
-        # crater_route seed 1); the next look-out is the better bet
-        if not node.nav_to(LOOK_X, y, 0.0, timeout=60.0, tries=1, adjust=True):
-            continue
+        # Two tries of 75 s (was one of 60 s, 2026-12-14: three tries cost ~120 s).
+        # With the servo bot most look-out failures were RPP 'collision ahead' stalls
+        # next to the spot, after which Nav2 gives up (2026-12-21 servo suites r6/r8,
+        # slalom 1: 0.35 m short). A look-out only needs a view of the pile, so 0.45 m
+        # counts as there, and a failed leg that ended within LOOK_NEAR looks anyway.
+        if not node.nav_to(LOOK_X, y, 0.0, timeout=75.0, tries=2, adjust=True, near=0.45):
+            d = math.hypot(node.pose[0] - LOOK_X, node.pose[1] - y)
+            if d > LOOK_NEAR:
+                continue
+            node.event('nav', f'look-out ({LOOK_X:.2f}, {y:.2f}) not reached, '
+                              f'{d:.2f} m short: looking from here')
         for yaw in (0.0, 0.6, -0.6):
             if not node.turn_clear(yaw):
                 node.event('safety', f'look heading {math.degrees(yaw):.0f} deg skipped at '
@@ -771,24 +1017,50 @@ def dig(node, pile, scoops, q_dig, reach, push, log, fits=None):
     """Up to `scoops` scoops on the pile's lane. fits(scoop_s), if given, is asked
     before every scoop after the first with the last scoop's measured length; a
     False ends the dig there, so the carry still makes the deadline."""
+    node.side_probes_on = False         # see AutoLoader.side_probes_on
+    try:
+        return _dig(node, pile, scoops, q_dig, reach, push, log, fits)
+    finally:
+        node.side_probes_on = True
+        if node.servo:
+            node.slam(True)
+
+
+def _dig(node, pile, scoops, q_dig, reach, push, log, fits=None):
     lane = pile['y']
+    drive = lane - node.lane_off      # servo arm: the rover's lane, collector centred on the pile's
     x_look = pile['face_x'] - 1.15
-    if not node.nav_to(x_look, lane, 0.0):
+    if not node.nav_to(x_look, drive, 0.0):
         return 0
     node.align(0.0, timeout=10)
+    if node.servo:
+        # SLAM off while working the pile: the scene changes under the camera (cubes moving,
+        # the face cut back) and wheel + gyro odometry carries the <1 m of moves. 2026-12-20,
+        # random 2: mid-dig, a FALSE loop closure (node 394 -> 113: 0.06 m by the link, 3.84 m
+        # by odometry) jumped map -> odom 3.89 m and the rover drove off the arena edge.
+        node.slam(False)
     done = 0
     scoop_s = None
+    # Pile coordinates are only good in the frame they were measured in. 2026-12-20,
+    # random 3: a 0.96 m map jump after scoop 1, then the 'look-out' (face - 1.15 from
+    # before the jump) was really AT the pile and scoop 2 drove through it, past the
+    # arena edge and tipped 49 deg. A jump ends digging on this lane; main() looks for
+    # the pile again before the next dig.
+    j0 = node.jumps()
     for k in range(scoops):
+        if node.jumps() > j0:
+            node.event('dig', f'localisation jumped: digging on this lane ends (scoop {k + 1} not started)')
+            break
         if k > 0 and fits is not None and scoop_s is not None and not fits(scoop_s):
             node.event('dig', f'scoop {k + 1} skipped: it (~{scoop_s:.0f} s) and the carry would miss the deadline')
             break
         t_scoop = node.now()
-        node.arm_to(L.TRAVEL_Q, 1.5)
+        node.arm_to(node.LOOK, 1.5)
         face, why = measure_face(node, lane)
         if face is None:
             # a wider view from 0.4 m further back before giving up
             x_back = node.pose[0] - 0.4
-            node.straight(-0.15, lane, lambda p: p[0] <= x_back, timeout=10)
+            node.straight(-0.15, drive, lambda p: p[0] <= x_back, timeout=10)
             face, why2 = measure_face(node, lane, secs=3.0)
             if face is None and node.drive_only and not pile['comp']:
                 face = pile['face_x']      # --pile given and nothing built there: test the legs
@@ -800,25 +1072,47 @@ def dig(node, pile, scoops, q_dig, reach, push, log, fits=None):
             break
         if node.drive_only:
             return drive_only_dig_stop(node, lane, face)
-        x_app = face - 0.15 - reach - L.bucket_length()
-        node.arm_to(L.CARRY_Q, 2.0)
+        x_app = face - 0.15 - reach - node.bucket_len
+        node.arm_to(node.CARRY, 2.0)
         if node.pose[0] > x_app:
-            node.straight(BACK_V, lane, lambda p: p[0] <= x_app, timeout=20)
-        if node.straight(0.18, lane, lambda p: p[0] >= x_app, timeout=30) == 'safety':
+            node.straight(BACK_V, drive, lambda p: p[0] <= x_app, timeout=20)
+        if node.straight(0.18, drive, lambda p: p[0] >= x_app, timeout=30) == 'safety':
             # stuck or tipping on the way to the face: no more scoops from this lane
-            node.straight(BACK_V, lane, lambda p, x=node.pose[0]: p[0] <= x - 0.3, timeout=10)
+            node.straight(BACK_V, drive, lambda p, x=node.pose[0]: p[0] <= x - 0.3, timeout=10)
             node.event('dig', f'approach stopped by safety at x {node.pose[0]:.2f}: digging ends')
             break
         node.arm_to(q_dig, 2.0)
-        why = node.straight(0.15, lane, lambda p: p[0] + reach >= face + push, timeout=25, stall=(1.5, 0.02))
-        node.arm_to(L.CARRY_Q, 2.0)
-        node.straight(BACK_V, lane, lambda p: p[0] <= x_app - 0.25, timeout=15)
-        node.dump()
+        why = node.straight(0.15, drive, lambda p: p[0] + reach >= face + push, timeout=25, stall=(1.5, 0.02))
+        node.arm_to(node.CARRY, 2.0)        # servo: dig -> curl -> carry
+        if node.servo:
+            # dump where it stands, then move: the curl leaves the collector at z >= 0.30
+            # (over the 0.16 m pile) and the dump goes back over the shoulder, away from it.
+            # --curls times per stop, each one pushing curl_step further into the pile.
+            node.dump()
+            for c in range(1, node.curls):
+                if node.jumps() > j0:
+                    node.event('dig', f'localisation jumped: curl {c + 1} not done')
+                    break
+                node.arm_to(q_dig, 0)
+                why = node.straight(0.15, drive, lambda p, c=c: p[0] + reach >= face + push + c * node.curl_step,
+                                    timeout=15, stall=(1.5, 0.02))
+                node.arm_to(node.CARRY, 0)
+                node.dump()
+                node.event('dig', f'scoop {k + 1}, curl {c + 1}/{node.curls}: push {why}')
+            # relative, not x_app: still right if the frame jumped meanwhile
+            xb = node.pose[0] - (0.40 + node.curl_step * (node.curls - 1))
+            node.straight(BACK_V, drive, lambda p: p[0] <= xb, timeout=15)
+        else:
+            # the CAD bucket dumps over the FRONT: clear of the pile first
+            node.straight(BACK_V, drive, lambda p: p[0] <= x_app - 0.25, timeout=15)
+            node.dump()
         done += 1
         node.event('dig', f'scoop {k + 1} at face x {face:.2f}: push {why}')
-        # back to the look-out spot for the next face measurement
-        node.arm_to(L.TRAVEL_Q, 2.0)
-        node.straight(BACK_V, lane, lambda p: p[0] <= face - 1.15, timeout=15)
+        # back to the look-out spot for the next face measurement (unless the frame jumped)
+        node.arm_to(node.LOOK, 2.0)
+        if node.jumps() > j0:
+            continue                    # the top of the loop ends the dig
+        node.straight(BACK_V, drive, lambda p: p[0] <= face - 1.15, timeout=15)
         scoop_s = node.now() - t_scoop
     return done
 
@@ -842,10 +1136,12 @@ def drive_only_dig_stop(node, lane, face):
 
 
 def carry_and_unload(node, strip_y, log):
-    node.arm_to(L.TRAVEL_Q, 2.0)
-    # back off the pile before Nav2 turns round
+    node.arm_to(node.TRAVEL, 2.0)
+    # back off the pile before Nav2 turns round (side probes off: still in its spread)
     x0 = node.pose[0]
+    node.side_probes_on = False
     node.straight(-0.15, node.pose[1], lambda p: p[0] <= x0 - 0.3, timeout=8)
+    node.side_probes_on = True
     # the approach is 0.70 m east of where the drop line meets the berm centre
     # (x 2.35 for the diagram's berm at X 1 m), so it moves with the berm given on the day
     x_stop = A.BERM_CENTRE[0] + CM.gate_reach() + CM.GATE_DROP
@@ -853,7 +1149,20 @@ def carry_and_unload(node, strip_y, log):
         # heading west, so the nose is at x - nose: stop it berm_gap east of the
         # berm target's east edge (BERM_TARGET = x0, x1, y0, y1)
         x_stop = A.BERM_TARGET[1] + node.berm_gap + node.nose
-    if not node.nav_to(x_stop + 0.70, strip_y, math.pi, timeout=240):
+    # The approach only needs to be near the strip lane, east of the stop: if a mapped
+    # obstacle touches the body there, try other spots, nearest first: east (longer
+    # run-in), west (down to a 0.3 m run-in), and up to 0.4 m off the lane (the straight
+    # run-in steers back onto it). 2026-12-20 servo runs: RPP 'collision ahead' near the
+    # fixed approach (2.04, 0.75) failed carries. 2026-12-21, slalom 1: east-only spots
+    # all ran into boulders (2.83, 0.49) and (2.83, 1.31), mapped ~0.25 m wide; with
+    # 0.10 m from the body to the nearest mapped cell the 0.12 m goal margin refused the
+    # approach itself. Margin 0.06 here: the last metre is a slow straight run.
+    berm_cands = sorted(((round(dx, 2), dy) for dx in np.arange(-0.4, 0.81, 0.1)
+                         for dy in (0.0, -0.1, 0.1, -0.2, 0.2, -0.3, 0.3, -0.4, 0.4)
+                         if (abs(dx) > 1e-6 or dy) and (dx >= 0 or abs(dy) <= 0.2)),
+                        key=lambda d: abs(d[0]) + 2 * abs(d[1]))
+    if not node.nav_to(x_stop + 0.70, strip_y, math.pi, timeout=240, adjust=berm_cands,
+                       known_only=True, margin=0.06):
         return False
     node.align(math.pi, timeout=15)
     for attempt in range(2):
@@ -871,17 +1180,24 @@ def carry_and_unload(node, strip_y, log):
         return True
     node.event('unload', f'at ({node.pose[0]:.2f}, {node.pose[1]:.2f}), drop line x '
                          f'{node.pose[0] - CM.gate_reach() - CM.GATE_DROP:.2f}')
+    if node.servo:
+        node.arm_to('lift', 0)      # arm back over the hopper, clear of the stream (tuck is in it)
     node.gate = L.GATE_OPEN
     node.sleep(2.0)
     x_open = node.pose[0]
     for k in range(6):
-        node.agitate(reps=CM.AGITATE_REPS, toward=1)
+        # servo robot: yaw wiggles only. Its 5 cm cubes run out down the 35 deg floor
+        # unaided, and the reverse jerk walked it 1.3 m back from the berm into a boulder
+        # (2026-12-20, schematic 1: ~0.1 m east per agitation)
+        node.agitate(reps=CM.AGITATE_REPS, toward=1, **({'jerk_v': 0.0} if node.servo else {}))
         if k % 2 == 1 and node.pose[0] - x_open < CM.FRONT_SPREAD - CM.UNLOAD_STEP:
             xh = node.pose[0] + CM.UNLOAD_STEP
             node.straight(-0.08, strip_y, lambda p: p[0] >= xh, timeout=5, heading=math.pi)
         node.sleep(0.8)
     node.gate = 0.0
     node.sleep(1.5)
+    if node.servo:
+        node.arm_to(node.TRAVEL, 0)
     # clear of the load before turning
     xb = node.pose[0] + 0.35
     node.straight(-0.15, strip_y, lambda p: p[0] >= xb, timeout=10, heading=math.pi)
@@ -913,18 +1229,42 @@ def main():
                     help='--drive-only: m, nose to the pile face at the dig stop')
     ap.add_argument('--berm-gap', type=float, default=0.10,
                     help='--drive-only: m, nose short of the berm target\'s near edge at the unload stop')
+    ap.add_argument('--curls', type=int, default=3,
+                    help='--arm servo: dig-curl-dump repeats at each dig stop, each pushing --curl-step further')
+    ap.add_argument('--curl-step', type=float, default=0.05)
+    ap.add_argument('--arm', default='cad', choices=['cad', 'servo'],
+                    help='cad: the lift-arm bucket; servo: the 4-servo arm via bot_arm (see the docstring)')
     ap.add_argument('--pile', default='', metavar='X,Y', help='skip the pile search: face x, lane y (arena)')
     args = ap.parse_args()
+    servo = args.arm == 'servo' and not args.drive_only
     if args.drive_only:
         q_dig = reach = None        # no arm: drive_only_dig_stop() uses the chassis nose
+    elif servo:
+        L.use_model('cac_bot', 'front')                 # chassis, hopper and gate are cac_bot's
+        q_dig = 'dig'
+        reach, s_len, s_off, s_front = servo_geometry()
     else:
         L.use_model('cac_bot', 'front')
         q_dig, reach = L.dig_geometry(L.FLOOR_DEPTH)
     offs = [float(v) for v in args.unload_strips.split(',')]
 
     rclpy.init()
-    node = AutoLoader(sim_time=not args.real, drive_only=args.drive_only)
+    node = AutoLoader(sim_time=not args.real, drive_only=args.drive_only, servo=servo)
     node.nose, node.face_gap, node.berm_gap = args.nose, args.face_gap, args.berm_gap
+    if servo:
+        node.bucket_len, node.lane_off = s_len, s_off
+        node.curls, node.curl_step = max(1, args.curls), args.curl_step
+        # its pile is 5 cm cubes: 0.16 m tall at the start, ~0.10 once dug into, so the
+        # 0.12 m face step (made for 10 cm cubes) loses it after one scoop (2026-12-20)
+        PileFinder.STEP = 0.08
+        # driving tucked: inside the chassis width, s_front ahead
+        node.BODY_F = max(0.30, s_front + 0.02)
+        # reverse guard: the chassis flanks, 0.05 m out (every reverse away from the pile is
+        # tucked; at the pile they are off, see side_probes_on)
+        node.SIDE_PROBES = [(bx, sy * (node.HALF_W + 0.05)) for bx in np.arange(node.REAR, 0.27, 0.1)
+                            for sy in (1, -1)]
+        node.get_logger().info(f'servo arm: collector back wall {reach:.3f} m ahead, {s_len:.3f} long, '
+                               f'centre y {s_off:+.3f}; arm front tucked {s_front:.3f}')
     if args.drive_only:
         # no arm: the body box ends at the chassis nose, not the folded arm's 0.50 m
         # (turn_clear skipped look headings in the clear, 2026-12-19 random 42)
@@ -949,7 +1289,7 @@ def main():
     node.set_state('ANCHOR')
     ok = anchor(node, log)
     if ok:
-        node.arm_to(L.TRAVEL_Q, 2.0)
+        node.arm_to(node.TRAVEL, 2.0)
         node.set_state('FIND_PILE')
         if args.pile:
             fx, fy = (float(v) for v in args.pile.split(','))
@@ -958,6 +1298,7 @@ def main():
         else:
             pile = find_pile(node, log)
         ok = pile is not None
+        jumps_at_find = node.jumps()
     k = 0
     last = None             # (cycle length s, s per scoop) of the last cycle, measured
     carry_s = None          # s, CARRY start -> unloaded, of the last cycle
@@ -988,14 +1329,25 @@ def main():
                 return True
             return args.deadline - (node.now() - node.t0) >= scoop_s + carry_s + args.scoop_margin
 
+        if node.jumps() > jumps_at_find and not args.pile:
+            # the pile was located in a frame that has since jumped: find it again
+            node.event('pile', 'localisation jumped since the pile was found: looking again')
+            node.arm_to(node.TRAVEL, 2.0)
+            again = find_pile(node, log, ys=sorted(LOOK_YS, key=lambda y: abs(y - pile['y'])))
+            jumps_at_find = node.jumps()
+            if again is None:
+                node.event('cycle', f'cycle {k + 1}: pile not found again')
+                break
+            pile = again
         n = dig(node, pile, scoops, q_dig, reach, args.push, log, fits)
         dig_s = node.now() - t_cyc
         if n == 0 and args.deadline - (node.now() - node.t0) > args.cycle_estimate:
             # the lane is dug out or the pile was misjudged: look again (from the
             # look-out nearest the old lane first) and try once more
-            node.arm_to(L.TRAVEL_Q, 2.0)
+            node.arm_to(node.TRAVEL, 2.0)
             near = sorted(LOOK_YS, key=lambda y: abs(y - pile['y']))
             again = find_pile(node, log, ys=near)
+            jumps_at_find = node.jumps()
             if again is not None:
                 pile = again
                 n = dig(node, pile, args.scoops, q_dig, reach, args.push, log, fits)
@@ -1015,7 +1367,9 @@ def main():
         node.event('cycle', f'cycle {k + 1} done at {node.now() - node.t0:.0f} s '
                             f'(took {last[0]:.0f} s, ~{last[1]:.0f} s a scoop, carry + unload {carry_s:.0f} s)')
         k += 1
-    node.arm_to(L.TRAVEL_Q, 2.0)
+    node.arm_to(node.TRAVEL, 2.0)
+    if node.servo:
+        node.arm_to('stow', 0)
     node.stop()
     node.set_state('DONE' if k > 0 else 'FAILED')
     node.publish_status()

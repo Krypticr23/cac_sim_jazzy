@@ -37,6 +37,8 @@ install(PROGRAMS
   # loader_mission.py as siblings.
   scripts/arena_layout.py
   scripts/competition_mission.py
+  # 4-servo arm (cac_bot arm:=servo) dig -> pour demo; needs bot_arm built.
+  scripts/servo_dig_demo.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -48,6 +50,7 @@ install(PROGRAMS
   scripts/marker_localizer.py
   scripts/crater_detector.py
   scripts/arena_keepout.py
+  scripts/boulder_fill.py
   scripts/autonomous_mission.py
   scripts/evaluate_run.py
   scripts/run_autonomy_suite.py

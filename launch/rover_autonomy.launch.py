@@ -11,6 +11,10 @@ team's ESP32 drive link, on the wall clock.
 
     # 2. the mission, wheels only (no arm on the link): anchor, Nav2 legs, pile finder
     ros2 launch cac_sim rover_autonomy.launch.py ... mission:=true
+    # ... with the 4-servo arm (bot_arm; zero and trim it first, bot_arm README):
+    #     dig, curl, dump into the hopper, carry, unload, as autonomy.launch.py arm:=servo
+    ros2 launch cac_sim rover_autonomy.launch.py ... arm:=servo arm_backend:=serial \\
+        arm_port:=/dev/ttyUSB1 mission:=true
     # ... the same, with no pile built: face x 7.6, lane y 2.5 (arena metres)
     ros2 launch cac_sim rover_autonomy.launch.py ... mission:=true pile:=7.6,2.5
 
@@ -26,7 +30,12 @@ What runs
   crater_detector.py     /crater/points from /nav/rgb_cloud
   arena_keepout.py       the wall band as obstacles, arena frame
   safety_monitor.py      stuck / tilt / localisation jumps -> /safety/status
-  autonomous_mission.py  mission:=true only; --real --drive-only (see its docstring)
+  autonomous_mission.py  mission:=true only; --real --drive-only (see its docstring),
+                         or --real --arm servo with arm:=servo
+  bot_arm servo_driver   arm:=servo only: /arm/pose -> the 4 servos (arm_backend,
+                         arm_port); publishes the arm joints on /joint_states for the
+                         URDF. The hopper GATE has no servo yet: the mission's gate
+                         commands (/hopper/gate_cmd) reach nothing on this robot
 
 Defaults are the 2026-11-29 bring-up's: LEVEL lidar (lidar_tilt_deg 0, depth +
 scan grid), ICP odometry (no encoders on the team sketch, so wheel odometry is
@@ -115,10 +124,24 @@ def launch_setup(context):
                                        '-p', f'image_topic:={CAM}/color/image_raw',
                                        '-p', f'frame_every:={a["frame_every"]}'],
                                   name='run_logger', output='screen'))
+    servo = a['arm'] == 'servo'
+    if servo:
+        # the arm's servo driver (bot_arm), real hardware: no robot_state_publisher of its
+        # own (rover_real's publishes cac_bot arm:=servo; the driver's /joint_states moves it)
+        out.append(IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(get_package_share_directory('bot_arm'),
+                                                       'launch', 'arm.launch.py')),
+            launch_arguments={'sim': 'false', 'rsp': 'false', 'rviz': 'false', 'gui': a['arm_gui'],
+                              'backend': a['arm_backend'], 'port': a['arm_port'],
+                              'start_pose': a['arm_start_pose']}.items()))
     if a['mission'].lower() == 'true':
-        cmd = [py, os.path.join(scripts, 'autonomous_mission.py'), '--real', '--drive-only',
-               '--cycles', a['cycles'], '--scoops', '1', '--time-limit', a['time_limit'],
-               '--nose', a['nose'], '--face-gap', a['face_gap'], '--berm-gap', a['berm_gap']]
+        cmd = [py, os.path.join(scripts, 'autonomous_mission.py'), '--real',
+               '--cycles', a['cycles'], '--time-limit', a['time_limit']]
+        if servo:
+            cmd += ['--arm', 'servo', '--scoops', a['scoops'], '--curls', a['curls']]
+        else:
+            cmd += ['--drive-only', '--scoops', '1',
+                    '--nose', a['nose'], '--face-gap', a['face_gap'], '--berm-gap', a['berm_gap']]
         if a['pile']:
             cmd += ['--pile', a['pile']]
         out.append(TimerAction(period=float(a['mission_delay']), actions=[
@@ -163,7 +186,16 @@ def generate_launch_description():
         arg('pile', default_value='', description='X,Y: skip the pile search (face x, lane y, arena m)'),
         arg('cycles', default_value='1'),
         arg('arm', default_value='false',
-            description='URDF arm and gate; false until the rebuilt arm has its URDF'),
+            description='false: no arm (the drive-only mission); servo: the 4-servo arm '
+                        '(BOT_URDF), bot_arm drives it and the mission digs with it'),
+        arg('arm_backend', default_value='',
+            description='arm:=servo: none|serial|pca9685 (empty = bot_arm config/servos.yaml)'),
+        arg('arm_port', default_value='', description='arm:=servo, backend serial: the servo ESP32 port'),
+        arg('arm_start_pose', default_value='',
+            description='arm:=servo: pose to move to at start (empty = servos limp until the first command)'),
+        arg('arm_gui', default_value='false', description='arm:=servo: bot_arm slider panel (needs a display)'),
+        arg('scoops', default_value='2', description='arm:=servo: scoops per cycle'),
+        arg('curls', default_value='3', description='arm:=servo: dig-curl-dump repeats per dig stop'),
         arg('nose', default_value='0.24',
             description='m, base_footprint to the FRONT-most point of the chassis (tape-measure it '
                         'with the arm as it is now): every drive-only stop is placed by it'),

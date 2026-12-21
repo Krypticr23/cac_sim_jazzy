@@ -203,7 +203,7 @@ global_costmap:
       transform_tolerance: 0.3
       footprint: "[[0.55, 0.47], [0.55, -0.47], [-0.88, -0.47], [-0.88, 0.47]]"
       footprint_padding: 0.03
-      plugins: ["static_layer", "yolo_layer", "keepout_layer", "inflation_layer"]
+      plugins: ["static_layer", "boulder_layer", "yolo_layer", "keepout_layer", "inflation_layer"]
       keepout_layer:
         # Craters (scripts/crater_detector.py: the depth camera, below the ground
         # plane) and the arena keep-out band (scripts/arena_keepout.py: the arena's
@@ -234,6 +234,18 @@ global_costmap:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_topic: /map                # RTAB-Map's grid: depth + tilted lidar
         map_subscribe_transient_local: true
+      boulder_layer:
+        # Half-seen boulders completed as discs (scripts/boulder_fill.py, /boulder/grid,
+        # 0 free / 100 occupied): the map holds only a boulder's near face, and two faces
+        # make a gap look wider than it is. A static layer takes each grid whole, so a
+        # disc that moves with a map correction leaves nothing behind; use_maximum: it
+        # only adds. Only in the costmap with nav.launch.py boulder_fill:=true.
+        plugin: "nav2_costmap_2d::StaticLayer"
+        enabled: true
+        map_topic: /boulder/grid
+        map_subscribe_transient_local: true
+        subscribe_to_updates: false
+        use_maximum: true
       yolo_layer:
         # YOLO's confirmed boulders/craters/markers as a grid (cac_yolo
         # ros/yolo_detector.py, /yolo/grid, 0 free / 100 occupied). A static

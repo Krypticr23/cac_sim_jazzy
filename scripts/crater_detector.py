@@ -46,7 +46,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import PointCloud2, PointField
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -164,6 +164,13 @@ class CraterDetector(Node):
         self.pub = self.create_publisher(PointCloud2, '/crater/points', latched)
         self.status = self.create_publisher(String, '/crater/status', 10)
         self.create_subscription(PointCloud2, g('cloud_topic'), self.on_cloud, qos_profile_sensor_data)
+        # /crater/pause (latched Bool): no new cells while True. The mission pauses it for
+        # each dig, as it pauses RTAB-Map: the rover stands pitched 10-16 deg into the pile
+        # with the collector in view, and the dug lane is below grade by design.
+        # 2026-12-21, servo slalom 2: a false crater cell at the rover's rear corner after
+        # the dig refused the back-off off the pile, and the carry never started.
+        self.paused = False
+        self.create_subscription(Bool, '/crater/pause', self.on_pause, latched)
         self.create_timer(0.5, self.publish)
 
     def lookup(self, target, source, stamp):
@@ -200,7 +207,14 @@ class CraterDetector(Node):
         m = self.get_parameter('edge_margin').value
         return (pa[:, 0] > m) & (pa[:, 0] < A.ARENA_X - m) & (pa[:, 1] > m) & (pa[:, 1] < A.ARENA_Y - m)
 
+    def on_pause(self, m):
+        if bool(m.data) != self.paused:
+            self.get_logger().info('paused (dig)' if m.data else 'resumed')
+        self.paused = bool(m.data)
+
     def on_cloud(self, msg):
+        if self.paused:
+            return
         g = lambda n: self.get_parameter(n).value     # noqa: E731
         now = self.get_clock().now().nanoseconds * 1e-9
         if now - self.last_t < 1.0 / g('rate'):

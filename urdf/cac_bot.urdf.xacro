@@ -85,7 +85,20 @@
        matches the CAD; a new URDF is coming), so robot_state_publisher, RViz and
        the TF tree carry no stale arm. The lugs on the hopper's front face stay. -->
   <xacro:arg name="arm" default="true"/>
+  <!-- arm:=servo is the 2026-12-20 export (~/Downloads/BOT_URDF.zip): a 4-servo
+       arm (yaw, shoulder, elbow, wrist; 270 deg hobby servos) on the box's
+       front-right corner with a dustpan collector, and the same front gate.
+       See the "servo arm" section. -->
   <xacro:property name="with_arm" value="${'$(arg arm)'.lower() in ('true', '1')}"/>
+  <xacro:property name="servo_arm" value="${'$(arg arm)'.lower() == 'servo'}"/>
+  <xacro:property name="with_gate" value="${with_arm or servo_arm}"/>
+  <!-- servo arm only: link masses = CAD x arm_mass_scale (the CAD's steel
+       densities; 0.35 ~ aluminium), and the servos' torque, kg*cm. GUESSES until
+       the parts are weighed and the servo model is known. -->
+  <xacro:arg name="arm_mass_scale" default="0.35"/>
+  <xacro:arg name="servo_torque_kgcm" default="60"/>
+  <xacro:property name="ams" value="${float('$(arg arm_mass_scale)')}"/>
+  <xacro:property name="servo_nm" value="${float('$(arg servo_torque_kgcm)') * 0.0980665}"/>
   <xacro:property name="gate_side" value="$(arg gate_side)"/>
   <xacro:if value="${gate_side not in ('rear', 'front')}">
     <xacro:ERROR_gate_side_must_be_rear_or_front/>
@@ -215,7 +228,7 @@
     <xacro:unless value="${rear_gate}">
       <visual>
         <origin xyz="0 0 0" rpy="0 0 ${cad_yaw}"/>
-        <geometry><mesh filename="${mesh_dir}/base_link.stl" scale="0.001 0.001 0.001"/></geometry>
+        <geometry><mesh filename="${mesh_dir}/${'servo_arm/' if servo_arm else ''}base_link.stl" scale="0.001 0.001 0.001"/></geometry>
         <material name="cad_silver"/>
       </visual>
     </xacro:unless>
@@ -265,8 +278,10 @@
     <xacro:cad_box x0="157.6"  x1="177.6"  y0="120.7"  y1="170.7"  z0="-85" z1="0" vis="${v}"/>
     <!-- two lugs off the front face carrying the arm pivot (y 215.7, z 40),
          outboard of the gate opening -->
+    <xacro:unless value="${servo_arm}">
     <xacro:cad_box x0="-168.6" x1="-148.6" y0="195.7" y1="235.7" z0="0" z1="60" vis="${v}"/>
     <xacro:cad_box x0="157.6"  x1="177.6"  y0="195.7" y1="235.7" z0="0" z1="60" vis="${v}"/>
+    </xacro:unless>
 
     <!-- E-stop and energy logger, rear top corner (not in the CAD; rulebook
          E-STOP 2: unobstructed, min 40 mm; logger at the highest practical spot).
@@ -419,6 +434,153 @@
   </gazebo>
   </xacro:if>
 
+
+  <!-- ================= servo arm (arm:=servo) =================
+       From ~/Downloads/BOT_URDF.zip (2026-12-20). Four 270 deg hobby servos,
+       joint names as bot_arm (~/cac_ws/src/bot_arm): arm_yaw (Revolute 16),
+       arm_shoulder (17), arm_elbow (18), arm_wrist (21, the collector).
+       Limits +-135 deg = the servo travel; 0 = the CAD pose, arm straight out
+       to the RIGHT. Signs: yaw + turns it towards the front (+90 = forward),
+       shoulder + lifts, elbow + folds down, wrist + tips the collector up.
+       The arm links keep CAD axes: the mount carries rpy 0 0 -pi/2, and every
+       origin, axis, CoM and mesh offset below is the export's, unchanged.
+       Driven by gz JointPositionControllers on /arm/<joint>/cmd (radians,
+       std_msgs/Float64), effort capped at servo_torque_kgcm like a servo
+       stalling; bot_arm's servo_driver backend:=gazebo ramps them.
+       Collisions: boxes from the meshes; the collector is a dustpan (back wall
+       62 mm, heel, floor sloping up 10 deg to the teeth, triangular side
+       plates, 249 mm wide). Bitmask 0x02 like the old bucket: hits the sand
+       grains (0x03), passes through the terrain (0x01). -->
+  <xacro:if value="${servo_arm}">
+  <link name="arm_1_1">
+    <inertial>
+      <origin xyz="0.032596 0 0"/>
+      <mass value="${0.42937409231292595*ams}"/>
+      <inertia ixx="${7.4e-05*ams}" iyy="${0.000196*ams}" izz="${0.000221*ams}" ixy="0" iyz="0" ixz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="-0.177632 -0.145689 -0.09"/>
+      <geometry><mesh filename="${mesh_dir}/servo_arm/arm_1_1.stl" scale="0.001 0.001 0.001"/></geometry>
+      <material name="arm_orange"/>
+    </visual>
+  </link>
+  <joint name="arm_mount" type="fixed">
+    <parent link="base_link"/>
+    <child link="arm_1_1"/>
+    <!-- CAD (177.632, 145.689, 90) mm -->
+    <origin xyz="0.145689 -0.177632 0.09" rpy="0 0 ${cad_yaw}"/>
+  </joint>
+  <link name="arm_2_1">
+    <inertial>
+      <origin xyz="0.057187 -0.000846 -0.013016"/>
+      <mass value="${1.4843604456165824*ams}"/>
+      <inertia ixx="${0.000439*ams}" iyy="${0.002223*ams}" izz="${0.002077*ams}" ixy="${2.8e-05*ams}" iyz="${0*ams}" ixz="${1e-06*ams}"/>
+    </inertial>
+    <visual>
+      <origin xyz="-0.231632 -0.145637 -0.102988"/>
+      <geometry><mesh filename="${mesh_dir}/servo_arm/arm_2_1.stl" scale="0.001 0.001 0.001"/></geometry>
+      <material name="arm_orange"/>
+    </visual>
+      <collision><origin xyz="0.0554 -0.0011 -0.0130"/><geometry><box size="0.1300 0.0370 0.0460"/></geometry></collision>
+  </link>
+  <gazebo reference="arm_2_1">
+    <mu1>0.8</mu1>
+    <mu2>0.8</mu2>
+    <collision><surface><contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
+  </gazebo>
+  <link name="arm_3_1">
+    <inertial>
+      <origin xyz="0.097479 -0.019030 0"/>
+      <mass value="${2.1125907581605388*ams}"/>
+      <inertia ixx="${0.000577*ams}" iyy="${0.007656*ams}" izz="${0.007997*ams}" ixy="${0.000111*ams}" iyz="${0*ams}" ixz="${0*ams}"/>
+    </inertial>
+    <visual>
+      <origin xyz="-0.342801 -0.161451 -0.089899"/>
+      <geometry><mesh filename="${mesh_dir}/servo_arm/arm_3_1.stl" scale="0.001 0.001 0.001"/></geometry>
+      <material name="arm_orange"/>
+    </visual>
+      <collision><origin xyz="0.1037 -0.0190 0.0001"/><geometry><box size="0.2030 0.0490 0.0260"/></geometry></collision>
+  </link>
+  <gazebo reference="arm_3_1">
+    <mu1>0.8</mu1>
+    <mu2>0.8</mu2>
+    <collision><surface><contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
+  </gazebo>
+  <link name="arm_4_1">
+    <inertial>
+      <origin xyz="0.092680 -0.014719 0.000081"/>
+      <mass value="${2.0414246621270595*ams}"/>
+      <inertia ixx="${0.000571*ams}" iyy="${0.006985*ams}" izz="${0.007324*ams}" ixy="${9.7e-05*ams}" iyz="${0*ams}" ixz="${-7e-06*ams}"/>
+    </inertial>
+    <visual>
+      <origin xyz="-0.547474 -0.153494 -0.08991"/>
+      <geometry><mesh filename="${mesh_dir}/servo_arm/arm_4_1.stl" scale="0.001 0.001 0.001"/></geometry>
+      <material name="arm_orange"/>
+    </visual>
+      <collision><origin xyz="0.0960 -0.0145 0.0001"/><geometry><box size="0.1830 0.0500 0.0260"/></geometry></collision>
+  </link>
+  <gazebo reference="arm_4_1">
+    <mu1>0.8</mu1>
+    <mu2>0.8</mu2>
+    <collision><surface><contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
+  </gazebo>
+  <link name="collector_1">
+    <inertial>
+      <origin xyz="0.037962 -0.026098 -0.016513"/>
+      <mass value="${2.2750771816660835*ams}"/>
+      <inertia ixx="${0.012326*ams}" iyy="${0.003*ams}" izz="${0.013505*ams}" ixy="${-0.000146*ams}" iyz="${-1.4e-05*ams}" ixz="${0.000884*ams}"/>
+    </inertial>
+    <visual>
+      <origin xyz="-0.72737 -0.162929 -0.089929"/>
+      <geometry><mesh filename="${mesh_dir}/servo_arm/collector_1.stl" scale="0.001 0.001 0.001"/></geometry>
+      <material name="gate_blue"/>
+    </visual>
+      <collision><origin xyz="0.0026 -0.0244 0.0001"/><geometry><box size="0.0440 0.0870 0.0400"/></geometry></collision>
+      <collision><origin xyz="0.0266 -0.0264 -0.0089"/><geometry><box size="0.0080 0.2490 0.0620"/></geometry></collision>
+      <collision><origin xyz="0.0380 -0.0264 -0.0384" rpy="0 0.5880 0"/><geometry><box size="0.0216 0.2490 0.0060"/></geometry></collision>
+      <collision><origin xyz="0.0852 -0.0264 -0.0384" rpy="0 -0.1786 0"/><geometry><box size="0.0732 0.2490 0.0060"/></geometry></collision>
+      <collision><origin xyz="0.0508 -0.1479 -0.0218" rpy="0 0.6435 0"/><geometry><box size="0.0850 0.0060 0.0460"/></geometry></collision>
+      <collision><origin xyz="0.0508 0.0951 -0.0218" rpy="0 0.6435 0"/><geometry><box size="0.0850 0.0060 0.0460"/></geometry></collision>
+  </link>
+  <gazebo reference="collector_1">
+    <mu1>0.8</mu1>
+    <mu2>0.8</mu2>
+    <collision><surface><contact><collide_bitmask>0x02</collide_bitmask></contact></surface></collision>
+  </gazebo>
+  <joint name="arm_yaw" type="revolute">
+    <parent link="arm_1_1"/>
+    <child link="arm_2_1"/>
+    <origin xyz="0.054 -5.2e-05 0.012988"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.356194" upper="2.356194" effort="${servo_nm}" velocity="5.2"/>
+    <dynamics damping="0.3" friction="0.05"/>
+  </joint>
+  <joint name="arm_shoulder" type="revolute">
+    <parent link="arm_2_1"/>
+    <child link="arm_3_1"/>
+    <origin xyz="0.111169 0.015814 -0.013089"/>
+    <axis xyz="-0.015658 -0.999877 0"/>
+    <limit lower="-2.356194" upper="2.356194" effort="${servo_nm}" velocity="5.2"/>
+    <dynamics damping="0.3" friction="0.05"/>
+  </joint>
+  <joint name="arm_elbow" type="revolute">
+    <parent link="arm_3_1"/>
+    <child link="arm_4_1"/>
+    <origin xyz="0.204673 -0.007957 1.1e-05"/>
+    <axis xyz="0.015658 0.999877 0"/>
+    <limit lower="-2.356194" upper="2.356194" effort="${servo_nm}" velocity="5.2"/>
+    <dynamics damping="0.3" friction="0.05"/>
+  </joint>
+  <joint name="arm_wrist" type="revolute">
+    <parent link="arm_4_1"/>
+    <child link="collector_1"/>
+    <origin xyz="0.179896 0.009435 1.9e-05"/>
+    <axis xyz="-0.015658 -0.999877 0"/>
+    <limit lower="-2.356194" upper="2.356194" effort="${servo_nm}" velocity="5.2"/>
+    <dynamics damping="0.3" friction="0.05"/>
+  </joint>
+  </xacro:if>
+
   <!-- ================= front gate ("Slider 13") =================
        A 6 mm plate on the outside of the front wall, sliding UP 0..0.13 m. Shut
        it covers the opening; open, its lower edge is at z 142 and the load runs
@@ -453,7 +615,7 @@
        So the CAD needs BOTH: >= 0.14 m of stroke and an opening as wide as
        the hopper (or guides that funnel the load off the side walls). Real
        sand is not cubes, but the margins are thin either way. -->
-  <xacro:if value="${with_arm and not rear_gate}">
+  <xacro:if value="${with_gate and not rear_gate}">
   <joint name="hopper_gate_joint" type="prismatic">
     <parent link="base_link"/>
     <child link="gate_link"/>
@@ -492,7 +654,7 @@
        ~0.14 m a 0.10 m cube on a 29 deg floor needs. The rover backs onto the
        berm and the load runs out behind it, as on the stand-in. These are
        starting numbers for the CAD; set the real ones from it. -->
-  <xacro:if value="${with_arm and rear_gate}">
+  <xacro:if value="${with_gate and rear_gate}">
   <joint name="hopper_gate_joint" type="prismatic">
     <parent link="base_link"/>
     <child link="gate_link"/>
@@ -768,6 +930,69 @@
       <cmd_min>-120</cmd_min>
     </plugin>
 
+    </xacro:if>
+
+    <xacro:if value="${servo_arm}">
+    <!-- Servo arm: one position controller per joint, effort capped at the
+         servo's torque. Starts folded in bot_arm's "stow" pose (yaw 90,
+         shoulder 90, elbow 120, wrist -105). Gains per joint for its inertia
+         about the axis (2 ms step): yaw/shoulder carry the whole arm, the wrist
+         only the collector. -->
+    <plugin filename="gz-sim-joint-position-controller-system"
+            name="gz::sim::systems::JointPositionController">
+      <joint_name>arm_yaw</joint_name>
+      <topic>arm/arm_yaw/cmd</topic>
+      <initial_position>1.5708</initial_position>
+      <p_gain>40</p_gain>
+      <i_gain>10</i_gain>
+      <d_gain>1.0</d_gain>
+      <i_max>${servo_nm}</i_max>
+      <i_min>${-servo_nm}</i_min>
+      <cmd_max>${servo_nm}</cmd_max>
+      <cmd_min>${-servo_nm}</cmd_min>
+    </plugin>
+    <plugin filename="gz-sim-joint-position-controller-system"
+            name="gz::sim::systems::JointPositionController">
+      <joint_name>arm_shoulder</joint_name>
+      <topic>arm/arm_shoulder/cmd</topic>
+      <initial_position>1.5708</initial_position>
+      <p_gain>60</p_gain>
+      <i_gain>20</i_gain>
+      <d_gain>1.5</d_gain>
+      <i_max>${servo_nm}</i_max>
+      <i_min>${-servo_nm}</i_min>
+      <cmd_max>${servo_nm}</cmd_max>
+      <cmd_min>${-servo_nm}</cmd_min>
+    </plugin>
+    <plugin filename="gz-sim-joint-position-controller-system"
+            name="gz::sim::systems::JointPositionController">
+      <joint_name>arm_elbow</joint_name>
+      <topic>arm/arm_elbow/cmd</topic>
+      <initial_position>2.0944</initial_position>
+      <p_gain>30</p_gain>
+      <i_gain>10</i_gain>
+      <d_gain>0.4</d_gain>
+      <i_max>${servo_nm}</i_max>
+      <i_min>${-servo_nm}</i_min>
+      <cmd_max>${servo_nm}</cmd_max>
+      <cmd_min>${-servo_nm}</cmd_min>
+    </plugin>
+    <plugin filename="gz-sim-joint-position-controller-system"
+            name="gz::sim::systems::JointPositionController">
+      <joint_name>arm_wrist</joint_name>
+      <topic>arm/arm_wrist/cmd</topic>
+      <initial_position>-1.8326</initial_position>
+      <p_gain>10</p_gain>
+      <i_gain>4</i_gain>
+      <d_gain>0.05</d_gain>
+      <i_max>${servo_nm}</i_max>
+      <i_min>${-servo_nm}</i_min>
+      <cmd_max>${servo_nm}</cmd_max>
+      <cmd_min>${-servo_nm}</cmd_min>
+    </plugin>
+    </xacro:if>
+
+    <xacro:if value="${with_gate}">
     <!-- Gate slider, metres, 0 shut, 0.13 open. Force, not torque. -->
     <plugin filename="gz-sim-joint-position-controller-system"
             name="gz::sim::systems::JointPositionController">
