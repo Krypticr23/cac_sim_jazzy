@@ -568,10 +568,18 @@ class AutoLoader(L.Loader):
             return self.servo_to(q)
         super().arm_to(q, secs)
 
+    SERVO_SETTLE = 0.4      # s after a no-feedback servo's command reaches the pose
+
     def servo_to(self, name, timeout=40.0):
         """bot_arm pose `name`, through SERVO_ROUTES, each hop sent to servo_driver
         and waited for until the measured angles are within 4 deg. False if a move
-        is refused or a hop times out (the arm stays where it got to)."""
+        is refused or a hop times out (the arm stays where it got to).
+
+        Real hobby servos report nothing back: servo_driver's /arm/status then has no
+        'measured', only 'deg', its own slewed command (max_speed_dps). There the hop is
+        done when that command has reached the pose, plus SERVO_SETTLE s for the horn to
+        catch up. (Waiting for 'measured' made every real hop sit out its whole timeout,
+        40 s, found 2026-12-21 before the first run on the robot.)"""
         if name == self.q:
             return True
         hops = servo_route(self.q, name)
@@ -584,10 +592,15 @@ class AutoLoader(L.Loader):
             # dig: the collector comes to rest ON the material, short of the pose (it is a
             # floor-on-grade pose): that is the dig, not a fault. 2026-12-20: curl 2 sat
             # 12 deg up on the pile and the full 40 s went by waiting.
-            limit = 8.0 if hop == 'dig' else timeout
+            # Only with feedback (the sim): a no-feedback servo's command always arrives, and
+            # carry -> dig took 8.6 s at 30 deg/s on the bench, past 8 s (2026-12-21).
+            limit = 8.0 if hop == 'dig' and 'measured' in self.arm_status else timeout
             while self.now() - t0 < limit:
                 st = self.arm_status
-                tgt, meas = st.get('target', {}), st.get('measured', {})
+                feedback = 'measured' in st
+                tgt = st.get('target', {})
+                meas = st['measured'] if feedback else st.get('deg', {})
+                tol = 4.0 if feedback else 0.5
                 at_tgt = all(abs(tgt.get(j, 1e9) - v) < 0.5 for j, v in want.items())
                 if not at_tgt and self.now() - sent > 1.0:
                     self.pose_pub.publish(String(data=hop))       # resend until accepted
@@ -595,16 +608,18 @@ class AutoLoader(L.Loader):
                 if f'pose {hop}:' in st.get('error', '') and sent > t0:
                     self.event('arm', f'{self.q} -> {hop} refused: {st["error"]}')
                     return False
-                if at_tgt and all(abs(meas.get(j, 1e9) - v) < 4.0 for j, v in want.items()):
+                if at_tgt and all(abs(meas.get(j, 1e9) - v) < tol for j, v in want.items()):
                     ok = True
+                    if not feedback:
+                        self.sleep(self.SERVO_SETTLE)
                     break
                 time.sleep(0.05)
             if not ok and hop == 'dig':
                 self.event('arm', f'dig: collector resting on material at shoulder '
-                                  f'{st.get("measured", {}).get("arm_shoulder")} deg')
+                                  f'{meas.get("arm_shoulder")} deg')
             elif not ok:
                 self.event('arm', f'{self.q} -> {hop}: not reached in {limit:.0f} s '
-                                  f'(measured {st.get("measured")})')
+                                  f'({"measured" if feedback else "commanded"} {meas})')
             self.q = hop
             self.sleep(0.3)
         return True
