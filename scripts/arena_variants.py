@@ -231,15 +231,35 @@ def _clear_of_markers(x, y, yaw):
     return True
 
 
+TURN_PIVOT_X = 0.30        # m ahead of base_footprint: where cac_bot turns in place
+                           # (loader_mission.PIVOT_X, measured)
+TURN_OPEN = 0.30           # m the turn may sweep past the start zone's OPEN (south, east) edges
+
+
+def turn_clear(x, y, yaw):
+    """Can the rover turn a full circle in place here (the mission's tag search does,
+    before it knows where it is)? The swept disc about the pivot must keep 0.05 m
+    off the west and north walls and MARKER_KEEP off the wall plates, and stay within
+    TURN_OPEN of the zone's open edges. 2026-12-21: a start 0.65 m off the north wall
+    swung the tail up the wall during the tag search (12 deg tilt, localizer refused
+    every view, no anchor)."""
+    px, py = x + TURN_PIVOT_X * math.cos(yaw), y + TURN_PIVOT_X * math.sin(yaw)
+    r = math.hypot(ROVER_REAR + TURN_PIVOT_X, ROVER_HALF_W)
+    x0, x1, y0, y1 = A.START
+    if px - r < x0 + 0.05 or py + r > y1 - 0.05 or px + r > x1 + TURN_OPEN or py - r < y0 - TURN_OPEN:
+        return False
+    return all(math.hypot(mx - px, my - py) > r + 0.125 + MARKER_KEEP for mx, my in MARKER_PLATES)
+
+
 def draw_start(rng):
     """(x, y, yaw) arena: footprint inside the start zone, clear of the plates,
-    heading N / S / E / W."""
+    room to turn in place, heading N / S / E / W."""
     for _attempt in range(2000):
         yaw = rng.choice([0.0, math.pi / 2, math.pi, -math.pi / 2])
         x = rng.uniform(A.START[0] + 0.3, A.START[1] - 0.3)
         y = rng.uniform(A.START[2] + 0.3, A.START[3] - 0.3)
         if all(A.inside(A.START, qx, qy, 0.05) for qx, qy in footprint(x, y, yaw)) \
-                and _clear_of_markers(x, y, yaw):
+                and _clear_of_markers(x, y, yaw) and turn_clear(x, y, yaw):
             return x, y, yaw
     raise RuntimeError('no start pose fits the start zone')
 

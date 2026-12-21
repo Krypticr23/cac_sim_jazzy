@@ -702,6 +702,51 @@
   <!-- the post ends under the lidar body (origin - 0.035) -->
   <xacro:property name="mast_top" value="${lidar_z - 0.035}"/>
 
+  <!-- ================= battery mount (2026-12-21) =================
+       B_MOUNT_extended.step (user's CAD), an open tray 216.8 x 242 x 65 mm with a
+       6 mm floor, converted to meshes/cac_bot/battery_mount.stl (mm, OpenCascade).
+       Bolted by its floor to the OUTSIDE of the LEFT side wall (base y 0.1686),
+       opening outward: 242 mm along the rover, centred between the axles; 216.8 mm
+       upright from just above the wheel tops (base z 0.019) to the box top (0.24);
+       65 mm out to y 0.234, inside the left wheels' outer face (0.249), so the
+       footprint does not grow. STL axes -> base_link: x up, y forward, z left.
+       battery_mount:=false leaves it off. battery_kg: the battery's mass IN the
+       tray, on top of the ~0.6 kg printed tray (body_mass already budgets a
+       battery somewhere in the box; pass the real one to see its pull left). -->
+  <xacro:arg name="battery_mount" default="true"/>
+  <xacro:arg name="battery_kg" default="0"/>
+  <xacro:if value="${'$(arg battery_mount)'.lower() in ('true', '1')}">
+    <xacro:property name="bm_x" value="${(front_x + rear_x)/2}"/>   <!-- centre along the rover -->
+    <xacro:property name="bm_y" value="0.1686"/>                    <!-- left wall's outer face -->
+    <xacro:property name="bm_z" value="0.030"/>                     <!-- bottom edge, base_link z -->
+    <xacro:property name="bm_L" value="0.242"/>
+    <xacro:property name="bm_H" value="0.2168"/>
+    <xacro:property name="bm_D" value="0.065"/>
+    <xacro:property name="bm_m" value="${0.6 + float('$(arg battery_kg)')}"/>
+    <link name="battery_mount_link">
+      <inertial>
+        <origin xyz="${bm_x} ${bm_y + bm_D/2} ${bm_z + bm_H/2}"/>
+        <mass value="${bm_m}"/>
+        <inertia ixx="${bm_m*(bm_D**2 + bm_H**2)/12}" iyy="${bm_m*(bm_L**2 + bm_H**2)/12}"
+                 izz="${bm_m*(bm_L**2 + bm_D**2)/12}" ixy="0" ixz="0" iyz="0"/>
+      </inertial>
+      <visual>
+        <origin xyz="${bm_x - bm_L/2} ${bm_y} ${bm_z}" rpy="0 ${-pi/2} ${-pi/2}"/>
+        <geometry><mesh filename="${mesh_dir}/battery_mount.stl" scale="0.001 0.001 0.001"/></geometry>
+        <material name="extrusion"/>
+      </visual>
+      <collision>
+        <origin xyz="${bm_x} ${bm_y + bm_D/2} ${bm_z + bm_H/2}"/>
+        <geometry><box size="${bm_L} ${bm_D} ${bm_H}"/></geometry>
+      </collision>
+    </link>
+    <joint name="battery_mount_joint" type="fixed">
+      <parent link="base_link"/>
+      <child link="battery_mount_link"/>
+      <origin xyz="0 0 0"/>
+    </joint>
+  </xacro:if>
+
   <link name="mast_link">
     <inertial>
       <origin xyz="0 0 ${(mast_z0 + mast_top)/2}"/>

@@ -157,3 +157,44 @@ def test_tilt_from_orientation_and_hold():
     assert [lv.update(t) for t in (25, 3, 25, 25)] == ['ok', 'ok', 'ok', 'ok']    # spikes do not count
     assert lv.update(25) == 'stop'                                               # held 3 checks
     assert S.TiltLevel().update(40) == 'stop'                                    # past TILT_NOW: at once
+
+
+def test_feature_motion_recovers_rover_motion():
+    rng = np.random.default_rng(1)
+    world = rng.uniform([-1, -2], [4, 2], (200, 2))            # features in the OLD frame
+    desc = rng.integers(0, 256, (200, 32), dtype=np.uint8)
+    dx, dy, dth = 0.30, 0.05, math.radians(8)                  # rover motion, old frame
+    R, t = S._se2(dx, dy, dth)
+    new = (world - t) @ R                                       # the same points seen after it
+    keep = rng.permutation(200)[:150]
+    f = S.feature_motion((new[keep], desc[keep]), (world, desc))
+    assert f and abs(f[0] - dx) < 0.01 and abs(f[1] - dy) < 0.01 and abs(f[2] - dth) < 0.01
+    # spinning wheels, camera still: SlipDetector says slip
+    sd = S.SlipDetector(S.feature_motion)
+    for k in range(25):
+        tk = k * 0.25
+        sd.add_wheel(tk, (0.2 * tk, 0.0, 0.0))
+        sd.add_scan(tk, (world, desc))
+        sd.check(tk)
+    assert sd.slipping and sd.last['scan_m'] < 0.01
+
+
+def test_off_walls_drops_points_near_walls():
+    # rover at arena (8.0, 2.5) facing east: base x = arena x
+    T = np.eye(4)
+    T[:2, 3] = (8.0, 2.5)
+    pts = np.array([[0.5, 0.0], [0.75, 0.0], [1.0, 0.0], [0.0, 2.4], [0.0, 1.0]])
+    kept = S.off_walls(pts, T, 9.0, 5.0, 0.30)
+    assert kept.tolist() == [[0.5, 0.0], [0.0, 1.0]]
+
+
+def test_pick_source_prefers_camera_then_lidar():
+    cam, scan = S.SlipDetector(), S.SlipDetector()
+    det = {'camera': cam, 'scan': scan}
+    assert S.pick_source(det, 10.0) is None
+    scan.judged_t = 9.5
+    assert S.pick_source(det, 10.0) == 'scan'           # camera never judged: the lidar
+    cam.judged_t = 9.0
+    assert S.pick_source(det, 10.0) == 'camera'         # camera judged: the camera
+    assert S.pick_source(det, 12.2) == 'scan'           # camera stale, lidar still fresh
+    assert S.pick_source({'camera': cam}, 20.0) is None

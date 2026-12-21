@@ -33,16 +33,26 @@ PASS, WARN, FAIL = 'PASS', 'WARN', 'FAIL'
 CAM = '/camera/camera'
 
 
-def topics(sim):
-    """(name, minimum Hz, FAIL or WARN if missing)."""
+def topics(sim, lidar='assist'):
+    """(name, minimum Hz, FAIL or WARN if missing). lidar: off | assist | full (see the
+    launch files). The wall mask's status must run unless lidar is full; its depth only flows
+    after the tag fix. With assist the lidar is a backup: a missing /scan only WARNs."""
     if sim:
-        return [('/scan', 4, FAIL), ('/rgbd/image', 5, FAIL), ('/rgbd/depth_image', 5, FAIL), ('/imu', 30, FAIL),
-                ('/odom', 10, FAIL), ('/localization/status', 0.5, FAIL), ('/safety/status', 2, WARN),
-                ('/crater/status', 0.2, WARN)]
-    return [('/scan', 5, FAIL), (CAM + '/color/image_raw', 10, FAIL),
-            (CAM + '/aligned_depth_to_color/image_raw', 10, FAIL), ('/imu/data', 50, FAIL), ('/odom', 10, FAIL),
-            ('/odom_icp', 5, WARN), ('/rover/status', 0.5, FAIL), ('/localization/status', 0.5, FAIL),
-            ('/safety/status', 2, WARN), ('/crater/status', 0.2, WARN)]
+        t = [('/rgbd/image', 5, FAIL), ('/rgbd/depth_image', 5, FAIL), ('/imu', 30, FAIL),
+             ('/odom', 10, FAIL), ('/localization/status', 0.5, FAIL), ('/safety/status', 2, WARN),
+             ('/crater/status', 0.2, WARN)]
+    else:
+        t = [(CAM + '/color/image_raw', 10, FAIL),
+             (CAM + '/aligned_depth_to_color/image_raw', 10, FAIL), ('/imu/data', 50, FAIL), ('/odom', 10, FAIL),
+             ('/rover/status', 0.5, FAIL), ('/localization/status', 0.5, FAIL),
+             ('/safety/status', 2, WARN), ('/crater/status', 0.2, WARN)]
+    if lidar == 'full':
+        t += [('/scan', 4 if sim else 5, FAIL)] + ([] if sim else [('/odom_icp', 5, WARN)])
+    else:
+        if lidar == 'assist':
+            t += [('/scan', 4 if sim else 5, WARN)]
+        t += [('/wall_mask/status', 0.5, FAIL), ('/masked/depth', 5, WARN)]
+    return t
 
 
 def jetson_checks():
@@ -75,6 +85,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--sim', action='store_true', help='sim topic names and sim time')
     ap.add_argument('--secs', type=float, default=8.0)
+    ap.add_argument('--lidar', nargs='?', const='full', default='assist', choices=('off', 'assist', 'full'),
+                    help='the lidar:= the rover runs with (default assist; bare --lidar = full)')
     a = ap.parse_args()
 
     import rclpy
@@ -89,7 +101,7 @@ def main():
     node = Node('preflight', parameter_overrides=[rclpy.parameter.Parameter('use_sim_time', value=a.sim)])
     tf = Buffer()
     TransformListener(tf, node)
-    want = topics(a.sim)
+    want = topics(a.sim, a.lidar)
     seen = {}                    # name -> [count, first wall t, last raw msg, type]
     subs = []
 
@@ -137,7 +149,7 @@ def main():
         frac = ok.mean() if len(r) else 0
         near = int((r[ok] < 0.15).sum()) if ok.any() else 0
         res.append(('lidar returns', PASS if frac > 0.4 else WARN, f'{100 * frac:.0f} % valid'))
-        res.append(('lidar lens clear', PASS if near < 5 else FAIL, f'{near} returns under 0.15 m'))
+        res.append(('lidar lens clear', PASS if near < 5 else (FAIL if a.lidar == 'full' else WARN), f'{near} returns under 0.15 m'))
     img = msg('/rgbd/image' if a.sim else CAM + '/color/image_raw')
     if img is not None and img.height:
         px = np.frombuffer(bytes(img.data), np.uint8)
@@ -179,7 +191,7 @@ def main():
     # ---- TF
     base = 'base_link'
     cam_frame = img.header.frame_id if img is not None else None
-    links = [(base, scan.header.frame_id if scan is not None else 'lidar_link', FAIL),
+    links = ([(base, scan.header.frame_id if scan is not None else 'lidar_link', FAIL if a.lidar == 'full' else WARN)] if a.lidar != 'off' else []) + [
              (base, cam_frame or 'camera_color_optical_frame', FAIL),
              (base, imu.header.frame_id if imu is not None else 'imu_link', WARN),
              ('odom', 'base_footprint', FAIL), ('map', 'odom', FAIL), ('arena', 'map', WARN)]

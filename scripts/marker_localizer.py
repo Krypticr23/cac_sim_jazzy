@@ -73,6 +73,14 @@ def wrap(a):
     return math.atan2(math.sin(a), math.cos(a))
 
 
+def mat_of_tf_q(q):
+    """3x3 from a geometry_msgs Quaternion."""
+    x, y, z, w = q.x, q.y, q.z, q.w
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
 def mat_of_tf(t):
     """4x4 from a geometry_msgs Transform."""
     q = t.rotation
@@ -174,6 +182,8 @@ class MarkerLocalizer(Node):
         self.T_base_cam = None
         self.R_base_imu = None
         self.turn_rate = 0.0
+        self.imu_up = None
+        self.imu_tilt = None              # rad, the base from level (IMU)
         self.anchor = None                # arena -> map, (x, y, yaw)
         self.cands = []
         self.fixes = 0
@@ -222,6 +232,20 @@ class MarkerLocalizer(Node):
                 pass
         if self.R_base_imu is not None:
             w = self.R_base_imu @ w
+            # the base's tilt from level, for the geometry check: from the IMU's
+            # orientation when it has one (the sim, imu_filter_madgwick on the rover),
+            # else from the accelerometer, low-passed
+            q = m.orientation
+            if m.orientation_covariance[0] != -1.0 and abs(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w - 1) < 0.05:
+                up = (mat_of_tf_q(q) @ self.R_base_imu.T).T @ np.array([0.0, 0.0, 1.0])
+            else:
+                a = self.R_base_imu @ np.array([m.linear_acceleration.x, m.linear_acceleration.y,
+                                                m.linear_acceleration.z])
+                up = a / max(np.linalg.norm(a), 1e-6)
+                if self.imu_up is not None:
+                    up = 0.98 * self.imu_up + 0.02 * up
+            self.imu_up = up
+            self.imu_tilt = math.acos(max(-1.0, min(1.0, float(up[2] / max(np.linalg.norm(up), 1e-6)))))
         self.turn_rate = abs(float(w[2]))
 
     def lookup(self, target, source, stamp):
@@ -291,9 +315,13 @@ class MarkerLocalizer(Node):
         z_err = T_arena_base[2, 3] - g('grade_z')
         zb = T_arena_base[:3, 2]                            # base z axis in the arena
         tilt = math.acos(max(-1.0, min(1.0, zb[2])))
-        if abs(z_err) > g('height_tol') or tilt > g('tilt_tol'):
+        # against the IMU's tilt, not against level: 2026-12-21 the drive-only sim rover
+        # squats ~10 deg nose-up once it turns in place, and every tag view was refused
+        if abs(z_err) > g('height_tol') or abs(tilt - (self.imu_tilt or 0.0)) > g('tilt_tol'):
             self.last = {'rejected': 'geometry', 'z_err': round(float(z_err), 3),
-                         'tilt_deg': round(math.degrees(tilt), 1), 'tags': used}
+                         'tilt_deg': round(math.degrees(tilt), 1),
+                         'imu_tilt_deg': None if self.imu_tilt is None else round(math.degrees(self.imu_tilt), 1),
+                         'tags': used}
             return
         base_arena = pose2(T_arena_base[0, 3], T_arena_base[1, 3],
                            math.atan2(T_arena_base[1, 0], T_arena_base[0, 0]))

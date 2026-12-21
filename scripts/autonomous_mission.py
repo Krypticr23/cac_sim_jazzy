@@ -365,6 +365,8 @@ class AutoLoader(L.Loader):
         self.state, self.cycle, self.events = 'INIT', 0, []
         self.cycles_done = 0
         self.t0 = None
+        self.time_limit = None      # s after t0: everything stops (main sets it)
+        self.dumping = False        # an unload under way may finish after the buzzer
         self.create_timer(0.02, self.update_pose)
         self.create_timer(1.0, self.publish_status)
 
@@ -505,7 +507,25 @@ class AutoLoader(L.Loader):
                 return float(gx), float(gy)
         return None
 
+    def time_over(self):
+        return (self.time_limit is not None and self.t0 is not None and not self.dumping
+                and self.now() - self.t0 >= self.time_limit)
+
+    def check_time(self):
+        """Raise TimeUp once the time limit has passed (not during an unload: the rules let
+        a dump already under way finish). 2026-12-22, random 1 with cycles uncapped: a third
+        cycle's dig approach dragged on and the rover was still driving at 634 s of 600."""
+        if self.time_over():
+            raise TimeUp()
+
     def straight(self, v, lane_y, until, timeout=30, stall=None, heading=0.0):
+        until = self._timed(until)
+        return self._straight(v, lane_y, until, timeout, stall, heading)
+
+    def _timed(self, until):
+        return lambda p: (self.check_time(), until(p))[1]   # noqa: E731
+
+    def _straight(self, v, lane_y, until, timeout=30, stall=None, heading=0.0):
         """Loader.straight, but a REVERSE move also ends when the rear would come within
         EDGE_MARGIN of the arena edge, or within 0.1 m of a mapped obstacle behind it
         (free_behind; 2026-12-13, slalom seed 1: the back-out after unloading touched
@@ -664,7 +684,7 @@ class AutoLoader(L.Loader):
         old = self.safety
         if s.get('stuck') and not old.get('stuck'):
             self.stuck_since = now
-            self.event('safety', f'stuck ({s["stuck"]}): wheels {s.get("wheel_m")} m, lidar {s.get("scan_m")} m')
+            self.event('safety', f'stuck ({s["stuck"]}): wheels {s.get("wheel_m")} m, seen ({s.get("motion_source", "scan")}) {s.get("scan_m")} m')
         if s.get('tilt') != old.get('tilt', 'ok') and s.get('tilt') != 'ok':
             if s.get('tilt') == 'stop':
                 self.tilt_since = now
@@ -684,7 +704,7 @@ class AutoLoader(L.Loader):
         if s.get('tilt') == 'stop' and self.tilt_since >= since:
             return f'tilt {s.get("tilt_deg")} deg'
         if s.get('stuck') and self.stuck_since >= since and not pushing:
-            return f'stuck ({s["stuck"]}: wheels {s.get("wheel_m")} m, lidar {s.get("scan_m")} m)'
+            return f'stuck ({s["stuck"]}: wheels {s.get("wheel_m")} m, seen ({s.get("motion_source", "scan")}) {s.get("scan_m")} m)'
         return None
 
     def on_cloud(self, m):
@@ -714,8 +734,13 @@ class AutoLoader(L.Loader):
             'events': self.events[-40:]})))
 
     # ------------------------------------------------------------------ nav
-    def set_allow_unknown(self, on):
-        """Smac's allow_unknown at run time (it takes it as a dynamic parameter). True if set."""
+    def set_allow_unknown(self, on, wait=15.0):
+        """Smac's allow_unknown at run time (it takes it as a dynamic parameter). True if set.
+        The planner RE-INITIALISES on this change (rebuilds its heuristic lookup table), so the
+        reply can take several seconds. 2026-12-22: the old 3 s wait gave up in 9 of 10 sim
+        runs while the change still went through: the mission then skipped its fallback and
+        left the planner on mapped-ground-only, and every carry plan from the dig spot failed
+        ("no valid path") until the map filled in; 3 of 6 random_1 runs failed the carry."""
         if not self.planner_params.wait_for_service(timeout_sec=2.0):
             return False
         req = SetParameters.Request()
@@ -723,7 +748,7 @@ class AutoLoader(L.Loader):
             type=ParameterType.PARAMETER_BOOL, bool_value=bool(on)))]
         fut = self.planner_params.call_async(req)
         t0 = time.monotonic()
-        while not fut.done() and time.monotonic() - t0 < 3.0:
+        while not fut.done() and time.monotonic() - t0 < wait:
             time.sleep(0.02)
         ok = fut.done() and fut.result() is not None and all(r.successful for r in fut.result().results)
         if not ok:
@@ -736,7 +761,11 @@ class AutoLoader(L.Loader):
         off) and falls back to crossing unknown ground if no such path exists. For the carry
         back to the berm, whose way out has been driven: a shortcut over unseen ground ends in
         dead ends found late (2026-12-20 servo runs, slalom/dense)."""
-        if not known_only or not self.set_allow_unknown(False):
+        if not known_only:
+            return self.nav_to_(x, y, yaw, timeout, tries, adjust, near=near, margin=margin)
+        if not self.set_allow_unknown(False):
+            # no answer is not "not set": put it back before planning anywhere
+            self.set_allow_unknown(True)
             return self.nav_to_(x, y, yaw, timeout, tries, adjust, near=near, margin=margin)
         try:
             self.event('nav', f'to ({x:.2f}, {y:.2f}) over mapped ground only')
@@ -804,6 +833,9 @@ class AutoLoader(L.Loader):
             jumps0 = self.safety.get('anchor_jumps', 0)
             t_check = self.now()
             while not rf.done():
+                if self.time_over():
+                    gh.cancel_goal_async()
+                    raise TimeUp()
                 if adjust and moves < 4 and self.now() - t_check > 2.0:
                     t_check = self.now()
                     lethal = self.lethal_probe()
@@ -1025,6 +1057,10 @@ def measure_face(node, lane_y, secs=2.0):
     return float(np.percentile(xs, 10)), None
 
 
+class TimeUp(Exception):
+    """The run's time limit passed (raised from the drive and Nav2 loops, caught in main)."""
+
+
 BACK_V = -0.22         # m/s, reversing down the dig lane (guarded by rear_clear / free_behind)
 
 
@@ -1156,6 +1192,21 @@ def carry_and_unload(node, strip_y, log):
     x0 = node.pose[0]
     node.side_probes_on = False
     node.straight(-0.15, node.pose[1], lambda p: p[0] <= x0 - 0.3, timeout=8)
+    # Nav2 will not plan from a footprint on mapped (lethal) cells: "Start occupied" on every
+    # try, and its costmap clearing cannot help, the cells are in the map itself (the pile's
+    # spread by the dig lane). 2026-12-22, random 1: the carry failed that way 3 times in a
+    # row. Back further down the lane, a step at a time, until the body box is clear.
+    for _ in range(4):
+        lethal = node.lethal_probe()
+        if lethal is None or node.spot_clear(*node.pose, lethal, margin=0.0):
+            break
+        room = node.free_behind(max_d=0.3)
+        if not room or room < 0.05:
+            break
+        x1 = node.pose[0]
+        node.event('carry', f'body on mapped cells at ({node.pose[0]:.2f}, {node.pose[1]:.2f}): '
+                            f'backing {room:.2f} m more before planning')
+        node.straight(-0.15, node.pose[1], lambda p, x1=x1, d=room: p[0] <= x1 - d, timeout=6)
     node.side_probes_on = True
     # the approach is 0.70 m east of where the drop line meets the berm centre
     # (x 2.35 for the diagram's berm at X 1 m), so it moves with the berm given on the day
@@ -1186,6 +1237,7 @@ def carry_and_unload(node, strip_y, log):
         # stuck on the run-in (berm material under the wheels): back out, try once more
         xb = node.pose[0] + 0.3
         node.straight(-0.15, strip_y, lambda p: p[0] >= xb, timeout=8, heading=math.pi)
+    node.dumping = True             # at the berm: this unload may run past the buzzer
     if node.drive_only:
         node.event('unload', f'drive-only: at ({node.pose[0]:.2f}, {node.pose[1]:.2f}), nose x '
                              f'{node.pose[0] - node.nose:.2f}, berm edge x {A.BERM_TARGET[1]:.2f}; pause')
@@ -1224,20 +1276,25 @@ def main():
     ap.add_argument('--cycles', type=int, default=2)
     ap.add_argument('--scoops', type=int, default=2, help='scoops per cycle')
     ap.add_argument('--time-limit', type=float, default=600.0, help='run time, s (prelims 10 min)')
-    ap.add_argument('--deadline', type=float, default=580.0,
+    ap.add_argument('--deadline', type=float, default=None,
                     help='s; plan every cycle and scoop to END by this (margin under --time-limit '
-                         'for the sim-vs-real speed and the last dump)')
+                         'for the sim-vs-real speed and the last dump). Default --time-limit - 20: '
+                         '580 in the 10 min prelims, 880 in the 15 min final')
     ap.add_argument('--scoop-margin', type=float, default=10.0,
                     help='s kept spare when a later scoop is weighed against the deadline')
     ap.add_argument('--cycle-estimate', type=float, default=220.0,
-                    help='s; the least time left for another cycle (the measured length of the '
-                         'last one, + --cycle-margin, counts if longer)')
+                    help='s; cycle length assumed before any cycle has been timed (then the '
+                         'mean measured length + --cycle-margin decides whether another starts)')
     ap.add_argument('--cycle-margin', type=float, default=25.0,
                     help='s added to the last cycle\'s measured length before starting another')
     ap.add_argument('--unload-strips', default='0,0.30')
     ap.add_argument('--push', type=float, default=0.03)
     ap.add_argument('--real', action='store_true', help='wall clock (the real rover), not /clock')
     ap.add_argument('--drive-only', action='store_true', help='no arm or gate (see the docstring)')
+    ap.add_argument('--body', default='',
+                    help="the robot's outer outline 'front,rear,left,right' m from base_footprint "
+                         "(rear, right negative): the body box of the turn/sweep checks and the "
+                         "reverse guard. Default: the sim model's")
     ap.add_argument('--nose', type=float, default=0.24,
                     help='--drive-only: m, base_footprint to the front-most point of the chassis')
     ap.add_argument('--face-gap', type=float, default=0.30,
@@ -1251,6 +1308,8 @@ def main():
                     help='cad: the lift-arm bucket; servo: the 4-servo arm via bot_arm (see the docstring)')
     ap.add_argument('--pile', default='', metavar='X,Y', help='skip the pile search: face x, lane y (arena)')
     args = ap.parse_args()
+    if args.deadline is None:
+        args.deadline = args.time_limit - 20.0
     servo = args.arm == 'servo' and not args.drive_only
     if args.drive_only:
         q_dig = reach = None        # no arm: drive_only_dig_stop() uses the chassis nose
@@ -1284,6 +1343,16 @@ def main():
         # no arm: the body box ends at the chassis nose, not the folded arm's 0.50 m
         # (turn_clear skipped look headings in the clear, 2026-12-19 random 42)
         node.BODY_F = args.nose
+    if args.body:
+        # the real robot, measured (rover_autonomy body:=): its sides and back, and its
+        # front unless the nose sticks out further
+        f, r, l, rt = (float(v) for v in args.body.split(','))
+        if not (f > 0 > r and l > 0 > rt):
+            sys.exit(f"--body must be 'front,rear,left,right' with rear and right negative: {args.body}")
+        node.BODY_F = max(node.BODY_F, f)
+        node.BODY_R = node.REAR = r
+        node.BODY_HW = node.HALF_W = max(l, -rt)
+        node.get_logger().info(f'body: front {node.BODY_F:.2f}, rear {r:.2f}, half width {node.HALF_W:.2f} m')
     # Single-threaded: every callback here is short (TF, the cloud, timers, action
     # futures the main thread polls), and rclpy's MultiThreadedExecutor costs far
     # more just to dispatch: measured 2026-12-11 against a running sim (~500 Hz
@@ -1301,87 +1370,102 @@ def main():
     while node.now() == 0:
         time.sleep(0.1)
     node.t0 = node.now()
-    node.set_state('ANCHOR')
-    ok = anchor(node, log)
-    if ok:
-        node.arm_to(node.TRAVEL, 2.0)
-        node.set_state('FIND_PILE')
-        if args.pile:
-            fx, fy = (float(v) for v in args.pile.split(','))
-            pile = {'face_x': fx, 'y': fy, 'y_span': [fy, fy], 'cells': 0, 'comp': []}
-            node.event('pile', f'given: face x {fx:.2f}, lane y {fy:.2f}')
-        else:
-            pile = find_pile(node, log)
-        ok = pile is not None
-        jumps_at_find = node.jumps()
+    node.time_limit = args.time_limit
     k = 0
     last = None             # (cycle length s, s per scoop) of the last cycle, measured
+    lengths = []            # s, every finished cycle
     carry_s = None          # s, CARRY start -> unloaded, of the last cycle
-    while ok and k < args.cycles:
-        left = args.deadline - (node.now() - node.t0)
-        scoops = args.scoops
-        if k > 0:
-            # Start another cycle only if it can END inside the time limit: a fixed
-            # 220 s let cycle 2 start with 266 s left and take 272 (finished at 606 s,
-            # random seed 1, 2026-12-14). If a full cycle will not fit, one with fewer
-            # scoops may (each scoop ~40 s).
-            need = max(args.cycle_estimate, last[0] + args.cycle_margin)
-            while scoops > 1 and left < need:
-                scoops -= 1
-                need -= last[1]
-            if left < need:
-                node.event('cycle', f'{left:.0f} s left < {need:.0f} needed: no cycle {k + 1}')
-                break
-            if scoops < args.scoops:
-                node.event('cycle', f'{left:.0f} s left: cycle {k + 1} with {scoops} scoop(s), needs ~{need:.0f} s')
-        node.cycle = k + 1
-        node.set_state('DIG')
-        t_cyc = node.now()
-
-        def fits(scoop_s):
-            # carry + unload as measured on the last cycle; unknown on cycle 1, which always digs in full
-            if carry_s is None:
-                return True
-            return args.deadline - (node.now() - node.t0) >= scoop_s + carry_s + args.scoop_margin
-
-        if node.jumps() > jumps_at_find and not args.pile:
-            # the pile was located in a frame that has since jumped: find it again
-            node.event('pile', 'localisation jumped since the pile was found: looking again')
+    pile = None
+    try:
+        node.set_state('ANCHOR')
+        ok = anchor(node, log)
+        if ok:
             node.arm_to(node.TRAVEL, 2.0)
-            again = find_pile(node, log, ys=sorted(LOOK_YS, key=lambda y: abs(y - pile['y'])))
+            node.set_state('FIND_PILE')
+            if args.pile:
+                fx, fy = (float(v) for v in args.pile.split(','))
+                pile = {'face_x': fx, 'y': fy, 'y_span': [fy, fy], 'cells': 0, 'comp': []}
+                node.event('pile', f'given: face x {fx:.2f}, lane y {fy:.2f}')
+            else:
+                pile = find_pile(node, log)
+            ok = pile is not None
             jumps_at_find = node.jumps()
-            if again is None:
-                node.event('cycle', f'cycle {k + 1}: pile not found again')
-                break
-            pile = again
-        n = dig(node, pile, scoops, q_dig, reach, args.push, log, fits)
-        dig_s = node.now() - t_cyc
-        if n == 0 and args.deadline - (node.now() - node.t0) > args.cycle_estimate:
-            # the lane is dug out or the pile was misjudged: look again (from the
-            # look-out nearest the old lane first) and try once more
-            node.arm_to(node.TRAVEL, 2.0)
-            near = sorted(LOOK_YS, key=lambda y: abs(y - pile['y']))
-            again = find_pile(node, log, ys=near)
-            jumps_at_find = node.jumps()
-            if again is not None:
+        while ok and k < args.cycles:
+            left = args.deadline - (node.now() - node.t0)
+            scoops = args.scoops
+            if k > 0:
+                # Start another cycle only if it can END inside the time limit: a fixed
+                # 220 s let cycle 2 start with 266 s left and take 272 (finished at 606 s,
+                # random seed 1, 2026-12-14). If a full cycle will not fit, one with fewer
+                # scoops may (each scoop ~40 s).
+                # The fixed --cycle-estimate only until a cycle has been timed: then the mean of
+                # the measured cycles + the margin. 2026-12-22, drive-only schematic 1 with
+                # cycles uncapped: cycles of 73, 144 and 97 s, then "165 s left < 198 needed"
+                # idled the last 165 s. Nothing is lost if the buzzer cuts a cycle short.
+                need = sum(lengths) / len(lengths) + args.cycle_margin
+                while scoops > 1 and left < need:
+                    scoops -= 1
+                    need -= last[1]
+                if left < need:
+                    node.event('cycle', f'{left:.0f} s left < {need:.0f} needed: no cycle {k + 1}')
+                    break
+                if scoops < args.scoops:
+                    node.event('cycle', f'{left:.0f} s left: cycle {k + 1} with {scoops} scoop(s), needs ~{need:.0f} s')
+            node.cycle = k + 1
+            node.set_state('DIG')
+            t_cyc = node.now()
+
+            def fits(scoop_s):
+                # carry + unload as measured on the last cycle; unknown on cycle 1, which always digs in full
+                if carry_s is None:
+                    return True
+                return args.deadline - (node.now() - node.t0) >= scoop_s + carry_s + args.scoop_margin
+
+            if node.jumps() > jumps_at_find and not args.pile:
+                # the pile was located in a frame that has since jumped: find it again
+                node.event('pile', 'localisation jumped since the pile was found: looking again')
+                node.arm_to(node.TRAVEL, 2.0)
+                again = find_pile(node, log, ys=sorted(LOOK_YS, key=lambda y: abs(y - pile['y'])))
+                jumps_at_find = node.jumps()
+                if again is None:
+                    node.event('cycle', f'cycle {k + 1}: pile not found again')
+                    break
                 pile = again
-                n = dig(node, pile, args.scoops, q_dig, reach, args.push, log, fits)
-        if n == 0:
-            node.event('cycle', f'cycle {k + 1}: nothing dug')
-            break
-        node.set_state('CARRY')
-        t_carry = node.now()
-        strip = A.BERM_CENTRE[1] + offs[min(k, len(offs) - 1)]
-        if not carry_and_unload(node, strip, log):
-            node.event('cycle', f'cycle {k + 1}: carry failed')
-            break
-        node.cycles_done = k + 1
-        carry_s = node.now() - t_carry
-        # per scoop ~ the dig phase over (scoops + the approach, about one scoop's time)
-        last = (node.now() - t_cyc, dig_s / (n + 1))
-        node.event('cycle', f'cycle {k + 1} done at {node.now() - node.t0:.0f} s '
-                            f'(took {last[0]:.0f} s, ~{last[1]:.0f} s a scoop, carry + unload {carry_s:.0f} s)')
-        k += 1
+            n = dig(node, pile, scoops, q_dig, reach, args.push, log, fits)
+            dig_s = node.now() - t_cyc
+            if n == 0 and args.deadline - (node.now() - node.t0) > args.cycle_estimate:
+                # the lane is dug out or the pile was misjudged: look again (from the
+                # look-out nearest the old lane first) and try once more
+                node.arm_to(node.TRAVEL, 2.0)
+                near = sorted(LOOK_YS, key=lambda y: abs(y - pile['y']))
+                again = find_pile(node, log, ys=near)
+                jumps_at_find = node.jumps()
+                if again is not None:
+                    pile = again
+                    n = dig(node, pile, args.scoops, q_dig, reach, args.push, log, fits)
+            if n == 0:
+                node.event('cycle', f'cycle {k + 1}: nothing dug')
+                break
+            node.set_state('CARRY')
+            t_carry = node.now()
+            strip = A.BERM_CENTRE[1] + offs[min(k, len(offs) - 1)]
+            unloaded = carry_and_unload(node, strip, log)
+            node.dumping = False
+            if not unloaded:
+                node.event('cycle', f'cycle {k + 1}: carry failed')
+                break
+            node.cycles_done = k + 1
+            carry_s = node.now() - t_carry
+            # per scoop ~ the dig phase over (scoops + the approach, about one scoop's time)
+            last = (node.now() - t_cyc, dig_s / (n + 1))
+            lengths.append(last[0])
+            node.event('cycle', f'cycle {k + 1} done at {node.now() - node.t0:.0f} s '
+                                f'(took {last[0]:.0f} s, ~{last[1]:.0f} s a scoop, carry + unload {carry_s:.0f} s)')
+            k += 1
+    except TimeUp:
+        node.dumping = False
+        node.stop()
+        node.event('cycle', f'time limit {args.time_limit:.0f} s reached during cycle {k + 1}: stopped')
     node.arm_to(node.TRAVEL, 2.0)
     if node.servo:
         node.arm_to('stow', 0)

@@ -105,6 +105,19 @@ def slam_toolbox(params):
                 entities=[change(Transition.TRANSITION_ACTIVATE)]))]
 
 
+def lidar_mode(v):
+    """lidar:= off | assist | full (false = off, true = full).
+    off     no lidar at all: the camera does everything
+    assist  the lidar runs but only as a BACKUP to the camera slip check, its points
+            wall-masked; not in the map, not for odometry. Unplugged or stale: ignored
+    full    the old setup: scan into RTAB-Map's grid, odom_source:=icp allowed, the
+            slip check on the raw scan (walls included: not for the 2027 competition)"""
+    m = {'false': 'off', 'true': 'full', 'no': 'off', 'none': 'off'}.get(v.strip().lower(), v.strip().lower())
+    if m not in ('off', 'assist', 'full'):
+        raise RuntimeError(f"lidar must be off, assist or full (or false / true), not {v!r}")
+    return m
+
+
 def launch_setup(context):
     share = get_package_share_directory('cac_sim')
     a = context.launch_configurations      # all plain strings by now
@@ -120,6 +133,15 @@ def launch_setup(context):
         raise RuntimeError('yolo:=true needs the RealSense')
     if on('nav') and mapping != 'rtabmap':
         raise RuntimeError('nav:=true needs mapping:=rtabmap (map -> odom and /map)')
+    lmode = lidar_mode(a['lidar'])
+    lidar = lmode != 'off'                 # the driver runs
+    if lmode != 'full' and mapping == 'slam_toolbox':
+        raise RuntimeError('mapping:=slam_toolbox is lidar-only: needs lidar:=full')
+    if lmode != 'full' and a['odom_source'] == 'icp':
+        raise RuntimeError('odom_source:=icp needs lidar:=full: use wheel (encoders + gyro)')
+    # the wall rule: every depth consumer reads the wall-masked depth (scripts/depth_wall_mask.py)
+    masked = realsense and mapping == 'rtabmap' and on('wall_mask')
+    depth_topic = '/masked/depth' if masked else CAM + '/aligned_depth_to_color/image_raw'
 
     import xacro
     model = a['model']
@@ -134,8 +156,7 @@ def launch_setup(context):
                                                # cac_bot only; empty = the sim's mast
                                                **({k: a[k] for k in MOUNT_ARGS} if model == 'cac_bot' else {})
                                                }).toxml()
-    out = [
-        Node(package='rplidar_ros', executable='rplidar_composition', name='rplidar', output='screen',
+    out = [Node(package='rplidar_ros', executable='rplidar_composition', name='rplidar', output='screen',
              parameters=[{'serial_port': a['lidar_port'],
                           'serial_baudrate': int(a['lidar_baud']),
                           'frame_id': 'lidar_link',
@@ -145,8 +166,8 @@ def launch_setup(context):
                           # the length changes every scan, which slam_toolbox may not accept.
                           'angle_compensate': a['lidar_scan_mode'] == 'Standard',
                           'scan_mode': a['lidar_scan_mode'],
-                          'inverted': False}]),
-
+                          'inverted': False}])] if lidar else []
+    out += [
         Node(package='cac_sim', executable='rover_bridge.py', name='rover_bridge', output='screen',
              parameters=[{'port': a['mcu_port'],
                           'encoders': on('encoders'),
@@ -190,6 +211,16 @@ def launch_setup(context):
                         parameters=[{'use_mag': False, 'world_frame': 'enu', 'publish_tf': False}],
                         remappings=[('imu/data_raw', CAM + '/imu'), ('imu/data', '/imu/data')]))
 
+    if masked:
+        # nothing on or past a wall reaches RTAB-Map, Nav2, the crater / pile finders or
+        # the slip check; no depth at all until the tag anchor (see the script)
+        out.append(ExecuteProcess(
+            cmd=['python3', os.path.join(share, 'scripts', 'depth_wall_mask.py'), '--ros-args',
+                 '-p', f'depth_topic:={CAM}/aligned_depth_to_color/image_raw',
+                 '-p', f'camera_info_topic:={CAM}/color/camera_info',
+                 '-p', f'margin:={a["wall_margin"]}'],
+            name='depth_wall_mask', output='screen'))
+
     if mapping == 'slam_toolbox':
         out += slam_toolbox([os.path.join(share, 'config', 'slam_toolbox_rover.yaml')])
     elif mapping == 'rtabmap':
@@ -197,12 +228,12 @@ def launch_setup(context):
                 'use_sim_time': 'false',
                 'profile': a['profile'],
                 'viz': 'false',
-                'lidar': 'true',
+                'lidar': 'true' if lmode == 'full' else 'false',     # assist: not in the map
                 'lidar_input': 'scan',
                 'lidar_range_max': a['lidar_range_max'],
                 'database_path': a['database_path'],
                 'rgb_topic': CAM + '/color/image_raw',
-                'depth_topic': CAM + '/aligned_depth_to_color/image_raw',
+                'depth_topic': depth_topic,
                 'camera_info_topic': CAM + '/color/camera_info',
                 'imu_topic': '/imu/data',          # imu_filter_madgwick below: with orientation
                 # a level scan's useful points are close; the tilted one drops its own bucket
@@ -223,12 +254,13 @@ def launch_setup(context):
             'use_sim_time': 'false',
             'profile': a['profile'],
             'model': nav_model,
-            'depth_topic': CAM + '/aligned_depth_to_color/image_raw',
+            'depth_topic': depth_topic,
             'depth_info_topic': CAM + '/aligned_depth_to_color/camera_info',
             'rgb_topic': CAM + '/color/image_raw',
             'odom_topic': {'wheel': '/odometry/filtered', 'icp': '/odom_icp',
                            'visual': '/odom_visual'}[a['odom_source']],
             'yolo': 'true' if on('yolo') else 'false',
+            'body': a['body'],
         }))
 
     if on('yolo'):
@@ -272,6 +304,15 @@ def generate_launch_description():
     return LaunchDescription([
         large_images(),
         arg('model', default_value='rover', description="urdf/<model>.urdf.xacro: 'rover' or 'cac_bot'"),
+        arg('lidar', default_value='full',
+            description='full (true): the lidar into RTAB-Map / slam_toolbox / icp, for bring-up; '
+                        'assist: driver only, /scan for the safety monitor backup, not in the map; '
+                        'off (false): no RPLidar. The 2027 wall rule: rover_autonomy uses assist'),
+        arg('wall_mask', default_value='true',
+            description='mapping:=rtabmap: all depth through scripts/depth_wall_mask.py '
+                        '(nothing on or past a wall; nothing before the tag anchor)'),
+        arg('wall_margin', default_value='0.30',
+            description='m inside the wall line also blanked; covers the tag anchor\'s error (0.15 let wall cells through in the sim)'),
         arg('lidar_port', default_value='/dev/rplidar', description='udev link from the setup scripts; else /dev/ttyUSB0'),
         arg('lidar_baud', default_value='256000', description='A2M12; see above for others'),
         arg('lidar_scan_mode', default_value='Standard', description='Standard, Boost or Sensitivity'),
@@ -287,6 +328,13 @@ def generate_launch_description():
             description='mcu_protocol:=drive: wheel m/s at pwm 255 (50 rpm x 0.160 m wheel; measure it)'),
         arg('track_scale', default_value='1.0',
             description='effective skid-steer track / wheel track; calibrate.py spin measures it'),
+        arg('body', default_value='0.25,-0.33,0.30,-0.30',
+            description="the real robot's OUTER outline, 'front,rear,left,right' m from base_footprint "
+                        "(the wheel centre; rear and right negative), wheels, battery box and arm "
+                        "bracket included: Nav2's footprint. Default: estimated from photos "
+                        "2026-12-21, rounded UP: front = the chute end (flaps at the back), battery "
+                        "box on the left, arm bracket front-right; frame 0.40 x 0.30, axles ~0.03 m "
+                        "ahead of its centre. Tape-measure it"),
         arg('encoders', default_value='true',
             description='false: odometry dead-reckoned from commands. mcu_protocol:=drive uses the v2 '
                         "board's ENC lines while they arrive and dead-reckons without them"),

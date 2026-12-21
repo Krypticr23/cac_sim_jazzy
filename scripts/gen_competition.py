@@ -61,10 +61,29 @@ FLIP_ROWS = True
 # INSIDE the zone, never in the obstacle zone.
 # Placed (and measured on the day) from the start zone's top-left corner, like the
 # berm, so they follow CAC_ARENA's width: 1.00 m and 1.95 m down from the north wall.
-MARKERS = [
-    (0, 0.04, A.ARENA_Y - 1.00, 0.0),          # west wall, facing east
-    (1, 1.00, A.ARENA_Y - 1.95, math.pi / 2),  # south edge of the start zone, facing in
-]
+#
+# 2026-12-21 the organisers narrowed it: "beacons and markers are strictly restricted to
+# the wall attached to the Starting Zone", and no tag on a marker's back. So tag 1's old
+# stand on the zone's south edge is out. CAC_TAG_LAYOUT picks the set (sim world,
+# localizer, calibrate.py and the rover all read it through this module):
+#   wall    (default) 0 on the west wall as before; 1 on the NORTH wall, 1.00 m east
+#           of the corner, facing south. Two walls: a two-tag fix still pins yaw.
+#   west    0 alone.
+#   west2   0 and 1 both on the west wall, 0.50 / 1.50 m down from the corner.
+#   legacy  the 2026-12-14 pair (tag 1 on a stand at the zone's south edge): NOT allowed.
+TAG_LAYOUTS = {
+    'wall': [(0, 0.04, A.ARENA_Y - 1.00, 0.0),             # west wall, facing east
+             (1, 1.00, A.ARENA_Y - 0.04, -math.pi / 2)],   # north wall, facing south
+    'west': [(0, 0.04, A.ARENA_Y - 1.00, 0.0)],
+    'west2': [(0, 0.04, A.ARENA_Y - 0.50, 0.0),
+              (1, 0.04, A.ARENA_Y - 1.50, 0.0)],
+    'legacy': [(0, 0.04, A.ARENA_Y - 1.00, 0.0),
+               (1, 1.00, A.ARENA_Y - 1.95, math.pi / 2)],  # south edge of the start zone, facing in
+}
+TAG_LAYOUT = os.environ.get('CAC_TAG_LAYOUT', 'wall')
+if TAG_LAYOUT not in TAG_LAYOUTS:
+    raise ValueError(f'CAC_TAG_LAYOUT must be one of {sorted(TAG_LAYOUTS)}, not {TAG_LAYOUT!r}')
+MARKERS = TAG_LAYOUTS[TAG_LAYOUT]
 # TWO tags (2026-12-14, the team's choice; the rulebook allows up to 4). These two
 # because the camera actually sees them: over 7 runs' ground-truth traces (1 Hz),
 # tag 0 was in view and facing the camera 261 s, tag 1 209 s, BOTH at once 146 s

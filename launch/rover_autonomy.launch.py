@@ -22,9 +22,10 @@ team's ESP32 drive link, on the wall clock.
     ros2 topic pub --once /estop std_msgs/msg/Bool '{data: true}'
 
 What runs
-  rover_real.launch.py   RPLidar, rover_bridge.py (/cmd_vel -> ESP32 DRIVE, /odom),
+  rover_real.launch.py   (RPLidar unless lidar:=off), rover_bridge.py (/cmd_vel -> ESP32 DRIVE, /odom),
                          RealSense (colour, aligned depth, IMU -> madgwick -> /imu/data),
                          robot_state_publisher (cac_bot + the measured mounts),
+                         depth_wall_mask.py (depth with the walls blanked, /masked/depth),
                          RTAB-Map + EKF, Nav2 with STVL and the colour clouds
   marker_localizer.py    arena -> map from the start-zone ArUco tags (the RealSense colour)
   crater_detector.py     /crater/points from /nav/rgb_cloud
@@ -37,19 +38,29 @@ What runs
                          URDF. The hopper GATE has no servo yet: the mission's gate
                          commands (/hopper/gate_cmd) reach nothing on this robot
 
-Defaults are the 2026-11-29 bring-up's: LEVEL lidar (lidar_tilt_deg 0, depth +
-scan grid), ICP odometry (no encoders on the team sketch, so wheel odometry is
-dead reckoning), swap_sides true (the real wiring), profile jetson.
+Defaults (2026-12-21): the camera does the work, the lidar only backs it up
+(lidar:=assist; the 2027 wall rule, see depth_wall_mask.py): wheel odometry
+from the v2 board's encoders + the D435i gyro (odom_source wheel), the map
+from the wall-masked depth, the slip check from the camera with the
+wall-masked scan as a backup when the camera judges nothing. A missing or
+stale lidar is ignored. swap_sides true (the real wiring), profile jetson.
+THE SWITCH:  lidar:=off   no lidar at all
+             lidar:=assist (default) as above
+             lidar:=full  the 2026-11-29 bring-up setup (odom_source:=icp possible)
 
 Before the first mission run (README "Real rover: autonomy"):
-  * measure camera_height / camera_pitch_deg / lidar_height and pass them: the
-    localizer rejects every fix if the camera height is 0.12 m off the URDF's;
-  * TWO tags, IDs 0 and 1, at gen_competition.MARKERS: 0 on the start zone's west
-    wall (0.04, 4.00) facing east, 1 on its south edge (1.00, 3.05) facing north,
-    plate TOP 0.45 m above the floor (tag_top:=, measure it), 0.25 m plate (0.184 m black square). ArUco DICT_4X4_50 by
+  * measure camera_height / camera_pitch_deg and pass them: the localizer
+    rejects every fix if the camera height is 0.12 m off the URDF's;
+  * tags ONLY on the start zone's walls (organisers, 2026-12-21), tag_layout:=
+    wall (default): ID 0 on the WEST wall 1.00 m down from the top-left corner,
+    facing east; ID 1 on the NORTH wall 1.00 m right of the corner, facing
+    south. Plate TOP 0.45 m above the floor (tag_top:=, measure it), 0.25 m
+    plate (0.184 m black square), nothing on the back. ArUco DICT_4X4_50 by
     default; tag_family:=apriltag for tag36h11. Print them with
     scripts/gen_markers.py [--family apriltag] --ids 0 1, or the anchor is wrong
     by however far they are off;
+  * put the rover near the MIDDLE of the start zone: it turns in place to find
+    the tags and needs ~0.7 m clear of both walls;
   * wheels off the ground first: check forward is forward and a left turn is left
     (swap_sides / invert_left / invert_right), and that /estop stops them.
 """
@@ -71,7 +82,20 @@ PASS = ('lidar_port', 'lidar_baud', 'mcu_port', 'swap_sides', 'invert_left', 'in
         'pwm_limit', 'max_wheel_speed', 'track_scale', 'lidar_yaw_deg', 'lidar_tilt_deg', 'camera_height',
         'camera_pitch_deg', 'lidar_height', 'odom_source', 'profile', 'database_path',
         'lidar_range_max', 'rviz', 'yolo', 'yolo_weights', 'yolo_rate', 'power_log', 'arm',
-        'encoders', 'ticks_per_rev')
+        'encoders', 'ticks_per_rev', 'body', 'lidar', 'wall_mask', 'wall_margin')
+
+
+def lidar_mode(v):
+    """lidar:= off | assist | full (false = off, true = full).
+    off     no lidar at all: the camera does everything
+    assist  the lidar runs but only as a BACKUP to the camera slip check, its points
+            wall-masked; not in the map, not for odometry. Unplugged or stale: ignored
+    full    the old setup: scan into RTAB-Map's grid, odom_source:=icp allowed, the
+            slip check on the raw scan (walls included: not for the 2027 competition)"""
+    m = {'false': 'off', 'true': 'full', 'no': 'off', 'none': 'off'}.get(v.strip().lower(), v.strip().lower())
+    if m not in ('off', 'assist', 'full'):
+        raise RuntimeError(f"lidar must be off, assist or full (or false / true), not {v!r}")
+    return m
 
 
 def launch_setup(context):
@@ -82,6 +106,11 @@ def launch_setup(context):
     # the berm and arena size given on the day, for every node that reads arena_layout
     os.environ['CAC_BERM'], os.environ['CAC_ARENA'] = a['berm'], a['arena']
     os.environ['CAC_TAG_TOP'] = a['tag_top']
+    os.environ['CAC_TAG_LAYOUT'] = a['tag_layout']
+    lidar = lidar_mode(a['lidar'])
+    if lidar != 'full' and a['odom_source'] == 'icp':
+        raise RuntimeError('odom_source:=icp needs lidar:=full (it matches the walls: not for the competition)')
+    depth = '/masked/depth' if a['wall_mask'].lower() == 'true' else CAM + '/aligned_depth_to_color/image_raw'
     sys.path.insert(0, scripts)
     import arena_layout as A        # noqa: E402  (fails loudly on a bad berm:=)
     print(A.describe(), flush=True)
@@ -95,6 +124,7 @@ def launch_setup(context):
         SetEnvironmentVariable('CAC_BERM', a['berm']),
         SetEnvironmentVariable('CAC_ARENA', a['arena']),
         SetEnvironmentVariable('CAC_TAG_TOP', a['tag_top']),
+        SetEnvironmentVariable('CAC_TAG_LAYOUT', a['tag_layout']),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(share, 'launch', 'rover_real.launch.py')),
             launch_arguments={'model': 'cac_bot', 'mapping': 'rtabmap', 'nav': 'true',
@@ -109,9 +139,16 @@ def launch_setup(context):
                        name='marker_localizer', output='screen'),
         ExecuteProcess(cmd=[py, os.path.join(scripts, 'crater_detector.py')],
                        name='crater_detector', output='screen'),
-        # stuck (wheels vs lidar), tilt (IMU), localisation jumps -> /safety/status
+        # stuck (wheels vs the camera; lidar:=assist adds the wall-masked lidar as a backup),
+        # tilt (IMU), localisation
+        # jumps -> /safety/status
         ExecuteProcess(cmd=[py, os.path.join(scripts, 'safety_monitor.py'), '--ros-args',
-                            '-p', 'imu_topic:=/imu/data'],
+                            '-p', 'imu_topic:=/imu/data',
+                            '-p', f'motion_source:={ {"off": "camera", "assist": "auto", "full": "scan"}[lidar]}',
+                            '-p', f'wall_margin:={a["wall_margin"]}',
+                            '-p', f'rgb_topic:={CAM}/color/image_raw',
+                            '-p', f'depth_topic:={depth}',
+                            '-p', f'camera_info_topic:={CAM}/color/camera_info'],
                        name='safety_monitor', output='screen'),
         ExecuteProcess(cmd=[py, os.path.join(scripts, 'arena_keepout.py')],
                        name='arena_keepout', output='screen'),
@@ -142,7 +179,7 @@ def launch_setup(context):
             cmd += ['--arm', 'servo', '--scoops', a['scoops'], '--curls', a['curls']]
         else:
             cmd += ['--drive-only', '--scoops', '1',
-                    '--nose', a['nose'], '--face-gap', a['face_gap'], '--berm-gap', a['berm_gap']]
+                    '--nose', a['nose'], '--body', a['body'], '--face-gap', a['face_gap'], '--berm-gap', a['berm_gap']]
         if a['pile']:
             cmd += ['--pile', a['pile']]
         out.append(TimerAction(period=float(a['mission_delay']), actions=[
@@ -153,6 +190,17 @@ def launch_setup(context):
 def generate_launch_description():
     arg = DeclareLaunchArgument
     return LaunchDescription([
+        arg('lidar', default_value='assist',
+            description='THE lidar switch. assist (default): RealSense map, wheel+gyro odometry, '
+                        'camera slip check with the wall-masked lidar only as a backup (unplugged / '
+                        'stale: ignored). off: no RPLidar at all. full: the old lidar setup '
+                        '(odom_source:=icp possible; walls used: not for the competition)'),
+        arg('wall_mask', default_value='true',
+            description='all depth through depth_wall_mask.py: nothing on or past a wall is used'),
+        arg('wall_margin', default_value='0.30',
+            description='m inside the wall line also blanked; covers the tag anchor\'s error (0.15 let wall cells through in the sim)'),
+        arg('tag_layout', default_value='wall',
+            description='gen_competition.TAG_LAYOUTS: wall (0 west wall, 1 north wall), west, west2'),
         arg('lidar_port', default_value='/dev/rplidar'),
         arg('lidar_baud', default_value='256000', description='A2M12'),
         arg('mcu_port', default_value='/dev/rover_mcu'),
@@ -171,7 +219,8 @@ def generate_launch_description():
         arg('camera_height', default_value='', description='m above ground; MEASURE (empty = sim 0.60)'),
         arg('camera_pitch_deg', default_value='', description='deg down; MEASURE (empty = sim 15)'),
         arg('lidar_height', default_value='', description='m above ground; MEASURE (empty = sim 0.70)'),
-        arg('odom_source', default_value='icp', description='icp, wheel or visual'),
+        arg('odom_source', default_value='wheel',
+            description='wheel (encoders + gyro EKF), visual, or icp (needs lidar:=full)'),
         arg('profile', default_value='jetson'),
         arg('database_path', default_value='~/.ros/real_rover.db',
             description='RTAB-Map DELETES this at start: never point it at a map you keep'),
@@ -188,7 +237,9 @@ def generate_launch_description():
         arg('frame_every', default_value='1.0', description='s between saved camera frames, 0 = none'),
         arg('mission_delay', default_value='30.0', description='s; RTAB-Map and Nav2 up first'),
         arg('pile', default_value='', description='X,Y: skip the pile search (face x, lane y, arena m)'),
-        arg('cycles', default_value='1'),
+        arg('cycles', default_value='20',
+            description='cap on dig-carry-dump cycles; 20 = as many as fit: a cycle starts only if '
+                        'the mean measured cycle + 25 s fits before time_limit - 20 s. 1 for a first test'),
         arg('arm', default_value='false',
             description='false: no arm (the drive-only mission); servo: the 4-servo arm '
                         '(BOT_URDF), bot_arm drives it and the mission digs with it'),
@@ -200,6 +251,9 @@ def generate_launch_description():
         arg('arm_gui', default_value='false', description='arm:=servo: bot_arm slider panel (needs a display)'),
         arg('scoops', default_value='2', description='arm:=servo: scoops per cycle'),
         arg('curls', default_value='3', description='arm:=servo: dig-curl-dump repeats per dig stop'),
+        arg('body', default_value='0.25,-0.33,0.30,-0.30',
+            description="the robot's OUTER outline 'front,rear,left,right' m from base_footprint "
+                        "(rear, right negative): Nav2's footprint and the mission's body checks"),
         arg('nose', default_value='0.24',
             description='m, base_footprint to the FRONT-most point of the chassis (tape-measure it '
                         'with the arm as it is now): every drive-only stop is placed by it'),
@@ -210,7 +264,7 @@ def generate_launch_description():
             description='m, the MEASURED height of each tag plate\'s top above the arena floor (<= 0.60)'),
         arg('tag_family', default_value='aruco',
             description='aruco (DICT_4X4_50) or apriltag (tag36h11); print tags 0 and 1, see README'),
-        arg('time_limit', default_value='600'),
+        arg('time_limit', default_value='600', description='s of run: 600 prelims, 900 the final'),
         arg('berm', default_value='1,4.25',
             description='X,Y m: berm target centre as CAC gives it, X right and Y DOWN from the '
                         'start zone top-left corner'),

@@ -46,11 +46,28 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.normpath(os.path.join(HERE, '..', 'scripts'))
 
 
+def lidar_mode(v):
+    """lidar:= off | assist | full (false = off, true = full).
+    off     no lidar at all: the camera does everything
+    assist  the lidar runs but only as a BACKUP to the camera slip check, its points
+            wall-masked; not in the map, not for odometry. Unplugged or stale: ignored
+    full    the old setup: scan into RTAB-Map's grid, odom_source:=icp allowed, the
+            slip check on the raw scan (walls included: not for the 2027 competition)"""
+    m = {'false': 'off', 'true': 'full', 'no': 'off', 'none': 'off'}.get(v.strip().lower(), v.strip().lower())
+    if m not in ('off', 'assist', 'full'):
+        raise RuntimeError(f"lidar must be off, assist or full (or false / true), not {v!r}")
+    return m
+
+
 def launch_setup(context):
     a = {k: LaunchConfiguration(k).perform(context) for k in
          ('variant', 'seed', 'run_dir', 'gui', 'mission', 'mission_delay', 'evaluate', 'cycles',
           'scoops', 'time_limit', 'rtabmap_profile', 'tag_family', 'berm', 'arena', 'record',
-          'drive_only', 'nose', 'yolo_layer', 'boulder_fill', 'tag_top', 'arm', 'arm_gui', 'curls')}
+          'drive_only', 'nose', 'yolo_layer', 'boulder_fill', 'tag_top', 'arm', 'arm_gui', 'curls',
+          'tag_layout', 'lidar', 'wall_mask')}
+    lidar = lidar_mode(a['lidar'])
+    wall_mask = a['wall_mask'].lower() == 'true'
+    depth = '/masked/depth' if wall_mask else '/rgbd/depth_image'
     drive_only = a['drive_only'].lower() == 'true'
     servo = a['arm'] == 'servo' and not drive_only
     if a['arm'] not in ('cad', 'servo'):
@@ -60,6 +77,7 @@ def launch_setup(context):
     # the world's tag textures (gen_competition reads it at import) and the localizer
     os.environ['CAC_TAG_FAMILY'] = a['tag_family']
     os.environ['CAC_TAG_TOP'] = a['tag_top']
+    os.environ['CAC_TAG_LAYOUT'] = a['tag_layout']
     # berm:= / arena:= for every node (arena_layout reads them); the sim world stays 9 x 5
     os.environ['CAC_BERM'] = a['berm']
     os.environ['CAC_ARENA'] = a['arena']
@@ -72,6 +90,7 @@ def launch_setup(context):
         SetEnvironmentVariable('CAC_BERM', a['berm']),
         SetEnvironmentVariable('CAC_ARENA', a['arena']),
         SetEnvironmentVariable('CAC_TAG_TOP', a['tag_top']),
+        SetEnvironmentVariable('CAC_TAG_LAYOUT', a['tag_layout']),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(HERE, 'sim.launch.py')),
             launch_arguments={'model': 'cac_bot', 'world_file': os.path.join(run_dir, 'world.sdf'),
@@ -81,12 +100,14 @@ def launch_setup(context):
                               'arm': 'false' if drive_only else ('servo' if servo else 'true')}.items()),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(HERE, 'rtabmap.launch.py')),
-            launch_arguments={'viz': 'false', 'profile': a['rtabmap_profile'],
+            launch_arguments={'viz': 'false', 'profile': a['rtabmap_profile'], 'lidar': 'true' if lidar == 'full' else 'false',
+                              'depth_topic': depth,
                               'database_path': os.path.join(run_dir, 'rtabmap.db')}.items()),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(HERE, 'nav.launch.py')),
             launch_arguments={'model': 'cac_bot_servo' if servo else 'cac_bot', 'use_sim_time': 'true',
-                              'yolo': a['yolo_layer'], 'boulder_fill': a['boulder_fill']}.items()),
+                              'yolo': a['yolo_layer'], 'boulder_fill': a['boulder_fill'],
+                              'depth_topic': depth}.items()),
         ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'marker_localizer.py'),
                             '--ros-args', '-p', 'use_sim_time:=true',
                             '-p', f'tag_family:={a["tag_family"]}'], output='screen'),
@@ -94,13 +115,19 @@ def launch_setup(context):
                             '--ros-args', '-p', 'use_sim_time:=true'], output='screen'),
         # stuck / tilt / localisation-jump watch; the mission reacts to /safety/status
         ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'safety_monitor.py'),
-                            '--ros-args', '-p', 'use_sim_time:=true'], output='screen'),
+                            '--ros-args', '-p', 'use_sim_time:=true',
+                            '-p', f'motion_source:={ {"off": "camera", "assist": "auto", "full": "scan"}[lidar]}',
+                            '-p', f'depth_topic:={depth}'], output='screen'),
         # the line driven, in the map frame, for RViz (/trail)
         ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'trail_publisher.py'),
                             '--ros-args', '-p', 'use_sim_time:=true'], output='screen'),
         # no sim time: a fixed band on a wall-clock timer (see arena_keepout.py)
         ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'arena_keepout.py')], output='screen'),
     ] + ([
+        # the wall rule: every depth consumer reads /masked/depth (scripts/depth_wall_mask.py)
+        ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'depth_wall_mask.py'),
+                            '--ros-args', '-p', 'use_sim_time:=true'], output='screen'),
+    ] if wall_mask else []) + ([
         # half-seen boulders completed as discs for the planner (/boulder/grid). OFF by
         # default: 2026-12-21 suite r8 (servo) 0/4 hard maps done with it vs 2/4 without,
         # more 'no valid path' (discs correct to ~0.15 m, but they close marginal gaps)
@@ -182,6 +209,15 @@ def generate_launch_description():
         arg('rtabmap_profile', default_value='pc'),
         arg('tag_family', default_value='aruco', description='aruco (DICT_4X4_50) or apriltag (tag36h11)'),
         arg('tag_top', default_value='0.45', description='m, tag plate top above grade (<= 0.60)'),
+        arg('tag_layout', default_value='wall',
+            description='wall (west + north wall), west (tag 0 only), west2 (two on the west wall), '
+                        'legacy (tag 1 on a stand: not allowed since 2026-12-21); gen_competition.TAG_LAYOUTS'),
+        arg('lidar', default_value='assist',
+            description='off: no lidar; assist: the camera slip check with the wall-masked lidar '
+                        'as a backup (ignored when missing or stale); full: the old lidar setup '
+                        '(true = full, false = off)'),
+        arg('wall_mask', default_value='true',
+            description='true: all depth goes through depth_wall_mask.py (nothing on or past a wall)'),
         arg('berm', default_value='1,4.25',
             description='X,Y m: berm target centre, X right and Y DOWN from the start zone top-left corner'),
         arg('arena', default_value='9,5', description='L,W m: arena length and width'),

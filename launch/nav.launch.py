@@ -83,8 +83,17 @@ MODEL_OVERRIDES = {
 }
 
 
+def body_footprint(body):
+    """'front,rear,left,right' (m from base_footprint; rear and right negative) -> the
+    Nav2 footprint polygon string."""
+    f, r, l, rt = (float(v) for v in body.split(','))
+    if not (f > 0 > r and l > 0 > rt):
+        raise RuntimeError(f"body must be 'front,rear,left,right' with rear and right negative, not '{body}'")
+    return f'[[{f}, {l}], [{f}, {rt}], [{r}, {rt}], [{r}, {l}]]'
+
+
 def resolved_params(src, use_sim_time, profile, model='rover', odom_topic='/odometry/filtered',
-                    yolo=False, boulder_fill=False):
+                    yolo=False, boulder_fill=False, body=''):
     """The yaml with use_sim_time in every node and the profile applied. One file
     for the container AND the components: the costmaps are child nodes of
     controller_server / planner_server and only see the container's params file."""
@@ -119,6 +128,10 @@ def resolved_params(src, use_sim_time, profile, model='rover', odom_topic='/odom
         gp = doc['global_costmap']['global_costmap']['ros__parameters']
         gp['plugins'] = [p for p in gp['plugins'] if p != 'boulder_layer']
     overrides = (PC_OVERRIDES if profile == 'pc' else []) + MODEL_OVERRIDES[model]
+    if body:                       # the measured real robot's outline beats the model's
+        fp = body_footprint(body)
+        overrides = overrides + [(['local_costmap', 'local_costmap'], 'footprint', fp),
+                                 (['global_costmap', 'global_costmap'], 'footprint', fp)]
     if overrides:
         for path, key, val in overrides:
             node = doc
@@ -146,7 +159,7 @@ def launch_setup(context):
         raise RuntimeError(f"model must be one of {sorted(MODEL_OVERRIDES)}, not '{a['model']}'")
     params = resolved_params(os.path.join(share, 'config', 'nav2_rover.yaml'), sim_time, profile,
                              a['model'], a['odom_topic'], a['yolo'].lower() == 'true',
-                             a['boulder_fill'].lower() == 'true')
+                             a['boulder_fill'].lower() == 'true', a['body'])
     sim = {'use_sim_time': sim_time}
     bts = os.path.join(share, 'config', 'behavior_trees')
 
@@ -216,6 +229,9 @@ def generate_launch_description():
     return LaunchDescription([
         arg('use_sim_time', default_value='true', description='false on the real rover'),
         arg('profile', default_value='jetson', description="'jetson' (lighter) or 'pc'"),
+        arg('body', default_value='',
+            description="'front,rear,left,right' m from base_footprint (rear, right negative): the "
+                        "robot's outer outline, replaces the model's footprint (real robot)"),
         arg('model', default_value='rover', description="'rover', 'cac_bot' or 'cac_bot_servo': footprint and turning radius"),
         arg('depth_topic', default_value='/rgbd/depth_image'),
         arg('depth_info_topic', default_value='/rgbd/camera_info'),
