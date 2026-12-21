@@ -154,6 +154,56 @@ on the GPU. The competition world uses a **2 ms physics step**, which roughly do
 real-time factor (0.44 to about 0.8 with the cubes spawned) with no visible change in digging,
 pouring or driving.
 
+### 6. The servo-arm robot (`arm:=servo`) and full autonomy
+
+The rebuilt robot (BOT_URDF, 2026-12-20): cac_bot with a **4-servo arm** (`arm_yaw`,
+`arm_shoulder`, `arm_elbow`, `arm_wrist`, 270° PWM servos) on the front-right corner. The arm
+package is `bot_arm` (`~/cac_ws/src/bot_arm`; its README has the poses, zeroing and the
+collision check). In Gazebo the same `servo_driver.py` runs with backend `gazebo`.
+
+```bash
+# the arm alone in the competition world; runs scripts/servo_dig_demo.py (demo:=false: robot only)
+ros2 launch cac_sim servo_arm_sim.launch.py
+# the whole mission with the arm: localise on the tags, find the pile, dig, carry, unload
+ros2 launch cac_sim autonomy.launch.py arm:=servo variant:=slalom seed:=2 gui:=false evaluate:=true
+#   curls:=3 (dig-curl-dump repeats per stop)   arm_gui:=true (bot_arm sliders)
+# a batch: each run in its own Gazebo partition / ROS domain; table at the end
+python3 scripts/run_autonomy_suite.py --presets slalom dense --seeds 1 2 --out /tmp/suite arm:=servo
+```
+
+**The mission** (`autonomous_mission.py --arm servo`) drives with the arm **tucked** (inside the
+chassis width; Nav2 footprint `cac_bot_servo`, +0.44/−0.24 m, ±0.28 m). At the pile it
+digs with the collector floor 15 mm under grade, curls, raises and dumps over the shoulder
+into the hopper, three times per stop (`curls`), each pushing 0.05 m deeper. Everything is
+physics, nothing is scripted: the pile is 32 cubes of 5 cm (the 9 cm collector cannot take the
+10 cm ones). It reads no ground truth and no `layout.json`.
+
+**Arena variants** (`scripts/arena_variants.py --list`): `schematic`, `random`, `dense`, `slalom`,
+`crater_route`, `exc_rocks`, `open`, plus the stress presets `oversize` and `crowded`. Every
+draw must pass two checks or it is redrawn: a disc of the rover's half-width can reach the
+excavation and construction zones, and so can the rover's **box** (0.75 x 0.56 m) turning
+no tighter than 0.40 m with 0.10 m to spare (`drivable()`, Reeds-Shepp moves). For scale:
+slalom 2 clears 0.20 m, slalom 1 0.15 m, dense 2 0.10 m.
+
+**Fixes from the servo test suites (2026-12-20/21),** each checked against ground truth or by
+replaying the recorded RTAB-Map databases:
+
+| Problem | Cause | Fix |
+|---|---|---|
+| Map jumps of 0.97 m and 3.07 m | false loop closures: odometry links trusted to ±3 cm let a 3 m error spread over 134 links pass `RGBD/OptimizeMaxError` | `odom_linear_variance` 1e-3 → 1e-4 (`rtabmap.launch.py`); replayed: both false closures rejected, true ones kept; 0 jumps in the next 6 runs |
+| Slalom 2 stuck at the first row | false obstacles 3.4–4 m out (noisy far ground in the depth image) closed the corridor | `Grid/NoiseFilteringRadius` 0.1 m, `MinNeighbors` 8: false cells 210 → 17, every boulder kept (slalom 1 99 → 20, dense 2 51 → 42, random 2 70 → 58) |
+| Boxed in at the pile after a dig | the crater detector marked false craters while the rover stood pitched into the pile | the mission pauses the crater detector (`/crater/pause`) with RTAB-Map for each dig |
+| Berm approach "blocked" | spots only tried further east, into the boulders; 0.12 m margin | spots west, east and up to 0.4 m off the lane, 0.06 m margin for that goal |
+| Carry into dead ends | the planner crossed unmapped ground | carry plans over mapped ground first (`allow_unknown` off), then falls back |
+| Look-out stalls ended runs | RPP "collision ahead" 0.3 m short of the spot | two tries of 75 s, 0.45 m counts as arrived; RPP look-ahead 1.0 s for this robot |
+
+`scripts/boulder_fill.py` (draws discs behind half-seen boulders) is **off** by default
+(`boulder_fill:=true`): its discs were accurate, but they closed marginal gaps (hard maps 0/4
+done with it, 2/4 without).
+
+Latest slalom runs (r12): slalom 1 done, 12 cubes on the berm in 619 s; slalom 2 unloaded
+14 cubes but ran past 600 s. See Known limitations.
+
 ---
 
 ## Prerequisites
@@ -593,6 +643,22 @@ STOP with ACKs, RC telemetry, and the 300 ms host timeout.
 
 Not tested: anything with a real sensor, and the mission past ANCHOR (no tags in view).
 
+**With the 4-servo arm** (`arm:=servo`): `rover_real.launch.py` loads the servo URDF and
+Nav2's `cac_bot_servo` footprint; `rover_autonomy.launch.py` also starts bot_arm's
+`servo_driver.py` on the real servos (`arm_backend:=serial|pca9685|none`, `arm_port:=`,
+`arm_start_pose:=`, `arm_gui:=`) with `rsp:=false`, and with `mission:=true` runs the digging
+mission (`--real --arm servo`, `scoops:=`, `curls:=`) instead of the drive-only one.
+
+```bash
+ros2 launch cac_sim rover_autonomy.launch.py camera_height:=... arm:=servo arm_backend:=serial \
+    arm_port:=/dev/ttyUSB1 mission:=true
+```
+
+Bench-checked on Jazzy without hardware (2026-12-21, `arm_backend:=none`): the driver comes
+up, the arm joints are on `/joint_states`, Nav2 has the servo footprint. Not run on the robot.
+The hopper **gate has no servo**, so gate commands reach nothing; the dig poses come from the
+sim. The `cac_rover` repo (branch `autonomy-servo-arm`) carries this plus `bot_arm/`.
+
 ### Safety monitor (`safety_monitor.py`)
 
 Both launches start it. It watches for what the pose estimate cannot show and publishes
@@ -672,7 +738,12 @@ launch/sim.launch.py         Gazebo, robot spawn, ROS <-> Gazebo bridges
 launch/rtabmap.launch.py     EKF + RTAB-Map (+ rtabmap_viz)
 launch/marker_nav.launch.py  ArUco marker detection and route following (cac_arena world)
 launch/rover_real.launch.py  REAL rover: RPLidar + rover_bridge + slam_toolbox, or RealSense +
-                             RTAB-Map (+ YOLO, RViz); Jetson settings by default
+                             RTAB-Map (+ YOLO, RViz); Jetson settings by default; arm:=servo
+launch/autonomy.launch.py    full autonomy in Gazebo (variant:= seed:= arm:=servo evaluate:=)
+launch/rover_autonomy.launch.py  the same stack on the REAL rover (arm:=servo: bot_arm + digging)
+launch/nav.launch.py         Nav2 (Smac Hybrid-A*, RPP, STVL); model:= cac_bot | cac_bot_servo
+launch/servo_arm_sim.launch.py   the servo arm alone in the competition world
+meshes/cac_bot/servo_arm/    the BOT_URDF base and arm meshes
 config/slam_toolbox_rover.yaml, config/rover_real.rviz   for rover_real.launch.py
 firmware/rover_base/         ESP32 + two MDD10A motor and encoder firmware for rover_bridge.py
 config/mapping.rviz          RViz view: map, lidar, robot, YOLO
@@ -686,6 +757,13 @@ scripts/
   competition_mission.py     the 2-cycle dig / carry / unload mission
   loader_mission.py          loader primitives (lane holding, pivot-point steering, arm moves)
   spawn_cubes.py             spawns the cube pile to dig
+  autonomous_mission.py      the sensor-only mission (Nav2 legs, pile finder, dig, carry, unload);
+                             --arm servo, --drive-only, --real
+  arena_variants.py          random arena layouts + the passability checks (disc and drivable box)
+  run_autonomy_suite.py, evaluate_run.py   batch runs and the referee (result.json, rule events)
+  crater_detector.py         craters from the depth cloud (/crater/points; /crater/pause)
+  boulder_fill.py            discs behind half-seen boulders (off by default)
+  servo_dig_demo.py          the servo arm's dig cycle on its own
   rover_bridge.py            REAL rover: /cmd_vel <-> motor controller over serial, /odom
   safety_monitor.py          stuck (wheels vs lidar) / tilt / localisation jumps -> /safety/status
   preflight.py, calibrate.py  REAL rover field day: health check; direction / speed / turn / mount calibration
@@ -722,6 +800,10 @@ scripts/
 - **The rover is 0.86 m wide across the wheels**, over the rulebook's 0.75 m limit. The sim
   keeps that track because the traction tuning was done at it.
 - **YOLO in sim needs fine-tuned weights**, which this repo does not ship. See section 4.
+- **Servo robot, sim (2026-12-21):** runs still go past 600 s (the first cycle's carry estimate
+  is the old robot's, so it starts a second scoop it has no time for), and on the way back it
+  scrapes boulders when its position estimate drifts 0.13-0.19 m. The hopper gate has no
+  servo on the real robot, and the dig poses are untested on the real arm.
 - **Nothing has run on a real Jetson or real sensors yet.** The real-rover launch is tested on
   Humble with simulated hardware only. See [Jetson Orin Nano](#jetson-orin-nano).
 
