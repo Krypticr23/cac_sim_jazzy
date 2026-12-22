@@ -82,6 +82,13 @@ class RoverBridge(Node):
         self.track_scale = p('track_scale', 1.0).value        # effective skid-steer track / track
         self.ticks_rev = p('ticks_per_rev', 1440.0).value     # encoder ticks per WHEEL revolution
         self.encoders = p('encoders', True).value
+        # broken encoders to leave out of their side's mean, e.g. 'FL' or 'FL,RR'
+        names = ('FL', 'FR', 'RL', 'RR')
+        skip = {s.strip().upper() for s in p('ignore_encoders', '').value.split(',') if s.strip()}
+        if skip - set(names) or skip >= {'FL', 'RL'} or skip >= {'FR', 'RR'}:
+            raise ValueError(f'ignore_encoders={sorted(skip)}: use FL FR RL RR, keeping one per side')
+        self.enc_left = [i for i in (0, 2) if names[i] not in skip]     # into ENC's FL, FR, RL, RR
+        self.enc_right = [i for i in (1, 3) if names[i] not in skip]
         self.max_v = p('max_linear', 0.30).value              # m/s
         self.max_w = p('max_angular', 0.8).value              # rad/s
         self.max_acc = p('max_accel', 0.5).value              # m/s^2 per wheel
@@ -233,7 +240,10 @@ class RoverBridge(Node):
                                    + ('' if self.encoders else ' NOT used (encoders:=false)'))
         self.enc_seen, self.enc_ts, self.enc_counts = now, ts, (fl, fr, rl, rr)
         if self.encoders:
-            self.on_ticks(*self.hw_unmap((fl + rl) / 2, (fr + rr) / 2), t=ts / 1000.0)
+            c = (fl, fr, rl, rr)
+            left = sum(c[i] for i in self.enc_left) / len(self.enc_left)
+            right = sum(c[i] for i in self.enc_right) / len(self.enc_right)
+            self.on_ticks(*self.hw_unmap(left, right), t=ts / 1000.0)
 
     def on_drive_line(self, line):
         f = line.split(',')

@@ -43,7 +43,7 @@ Defaults (2026-12-21): the camera does the work, the lidar only backs it up
 from the v2 board's encoders + the D435i gyro (odom_source wheel), the map
 from the wall-masked depth, the slip check from the camera with the
 wall-masked scan as a backup when the camera judges nothing. A missing or
-stale lidar is ignored. swap_sides true (the real wiring), profile jetson.
+stale lidar is ignored. swap_sides + both inverts (the real wiring), profile jetson.
 THE SWITCH:  lidar:=off   no lidar at all
              lidar:=assist (default) as above
              lidar:=full  the 2026-11-29 bring-up setup (odom_source:=icp possible)
@@ -82,7 +82,7 @@ PASS = ('lidar_port', 'lidar_baud', 'mcu_port', 'swap_sides', 'invert_left', 'in
         'pwm_limit', 'max_wheel_speed', 'track_scale', 'lidar_yaw_deg', 'lidar_tilt_deg', 'camera_height',
         'camera_pitch_deg', 'lidar_height', 'odom_source', 'profile', 'database_path',
         'lidar_range_max', 'rviz', 'yolo', 'yolo_weights', 'yolo_rate', 'power_log', 'arm',
-        'encoders', 'ticks_per_rev', 'body', 'lidar', 'wall_mask', 'wall_margin')
+        'encoders', 'ignore_encoders', 'ticks_per_rev', 'body', 'lidar', 'wall_mask', 'wall_margin')
 
 
 def lidar_mode(v):
@@ -204,14 +204,15 @@ def generate_launch_description():
         arg('lidar_port', default_value='/dev/rplidar'),
         arg('lidar_baud', default_value='256000', description='A2M12'),
         arg('mcu_port', default_value='/dev/rover_mcu'),
-        arg('swap_sides', default_value='true', description='the real wiring (2026-11-29)'),
-        arg('invert_left', default_value='false'),
-        arg('invert_right', default_value='false'),
+        arg('swap_sides', default_value='true', description='true with both inverts: the real wiring (turns checked 2026-12-22)'),
+        arg('invert_left', default_value='true', description='rover drove backwards when told forwards (2026-12-21)'),
+        arg('invert_right', default_value='true', description='rover drove backwards when told forwards (2026-12-21)'),
         arg('pwm_limit', default_value='80', description='max |pwm| of 255; keep it low at first'),
         arg('max_wheel_speed', default_value='0.419', description='wheel m/s at pwm 255: calibrate.py drive'),
         arg('track_scale', default_value='1.0', description='effective / wheel track: calibrate.py spin'),
         arg('encoders', default_value='true',
             description="use the v2 drive board's ENC lines for /odom (dead reckoning without them)"),
+        arg('ignore_encoders', default_value='FL', description='FL encoder not read (2026-12-22); empty = all four'),
         arg('ticks_per_rev', default_value='1440', description='encoder counts per wheel turn (x4)'),
         arg('lidar_tilt_deg', default_value='0', description='the real lidar is level'),
         arg('lidar_yaw_deg', default_value='0',
@@ -220,7 +221,7 @@ def generate_launch_description():
         arg('camera_pitch_deg', default_value='', description='deg down; MEASURE (empty = sim 15)'),
         arg('lidar_height', default_value='', description='m above ground; MEASURE (empty = sim 0.70)'),
         arg('odom_source', default_value='wheel',
-            description='wheel (encoders + gyro EKF), visual, or icp (needs lidar:=full)'),
+            description='wheel (encoders + gyro EKF), mixed (plus visual speed), visual, or icp (needs lidar:=full)'),
         arg('profile', default_value='jetson'),
         arg('database_path', default_value='~/.ros/real_rover.db',
             description='RTAB-Map DELETES this at start: never point it at a map you keep'),

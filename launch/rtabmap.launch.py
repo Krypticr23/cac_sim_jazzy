@@ -244,8 +244,8 @@ JETSON_PARAMS = {
 
 def launch_setup(context):
     odom_source = LaunchConfiguration('odom_source').perform(context)
-    if odom_source not in ('wheel', 'visual', 'icp'):
-        raise RuntimeError(f"odom_source must be wheel, visual or icp, not '{odom_source}'")
+    if odom_source not in ('wheel', 'mixed', 'visual', 'icp'):
+        raise RuntimeError(f"odom_source must be wheel, mixed, visual or icp, not '{odom_source}'")
     odom_linear_variance = float(LaunchConfiguration('odom_linear_variance').perform(context))
     use_viz = LaunchConfiguration('viz').perform(context).lower() == 'true'
     use_lidar = LaunchConfiguration('lidar').perform(context).lower() == 'true'
@@ -272,8 +272,8 @@ def launch_setup(context):
     # rtabmap_viz read odometry from TF and ignore the topic.
     icp_range_min = LaunchConfiguration('icp_range_min').perform(context)
     icp_ratio = LaunchConfiguration('icp_ratio').perform(context)
-    odom_topic = {'wheel': '/odometry/filtered', 'visual': '/odom_visual',
-                  'icp': '/odom_icp'}[odom_source]
+    odom_topic = {'wheel': '/odometry/filtered', 'mixed': '/odometry/filtered',
+                  'visual': '/odom_visual', 'icp': '/odom_icp'}[odom_source]
 
     grid_sensor = LaunchConfiguration('grid_sensor').perform(context)
     if grid_sensor not in ('0', '1', '2'):
@@ -309,56 +309,52 @@ def launch_setup(context):
     nodes = []
 
     # ---- Wheel + IMU EKF, the default odometry source ----------------------
-    ekf = Node(
-        package='robot_localization',
-        executable='ekf_node',
-        name='ekf_odom',
-        output='screen',
-        parameters=[{
-            'use_sim_time': sim_time,
-            'frequency': 50.0,
-            'two_d_mode': True,
-            'publish_tf': True,
-            'odom_frame': 'odom',
-            'base_link_frame': 'base_footprint',
-            'world_frame': 'odom',
-            'odom0': t['wheel_odom_topic'],
-            # vx, vy from the wheels. NOT vyaw: skid-steer wheels over-report
-            # yaw rate ~3.6x (measured 2026-08-30) and, fused next to the gyro,
-            # they won -- 2026-10-17 the EKF ended a 2-cycle mission 76 deg off
-            # heading and 2.1 m off position, which smeared the whole map.
-            # Heading comes from the gyro alone.
-            'odom0_config': [False, False, False,
-                             False, False, False,
-                             True, True, False,
-                             False, False, False,
-                             False, False, False],
-            'odom0_differential': False,
-            'imu0': t['imu_topic'],
-            # Yaw rate ONLY. NO absolute orientation: that would be a heading
-            # reference the rules do not let us have, and this IMU has no
-            # magnetometer anyway.
-            #
-            # ax is deliberately NOT fused (was True until 2026-08-30, and it
-            # was the reason this filter drifted worse than its own raw input).
-            # two_d_mode forces roll and pitch to zero, so
-            # imu0_remove_gravitational_acceleration subtracts a straight-down
-            # (0,0,g) and leaves the whole horizontal component of gravity
-            # behind whenever the rover is actually tilted. Measured on a
-            # 3.09 deg slope: stationary ax reads -0.522 m/s^2 against a
-            # predicted g*sin(3.09deg) = 0.529. The EKF double-integrated that
-            # into ~950 m of drift per minute of tilt. On sand the rover is
-            # tilted essentially all the time, so never turn this back on
-            # while two_d_mode is set.
-            'imu0_config': [False, False, False,
-                            False, False, False,
-                            False, False, False,
-                            False, False, True,
-                            False, False, False],
-            'imu0_differential': False,
-            'imu0_remove_gravitational_acceleration': True,
-        }],
-    )
+    ekf_params = {
+        'use_sim_time': sim_time,
+        'frequency': 50.0,
+        'two_d_mode': True,
+        'publish_tf': True,
+        'odom_frame': 'odom',
+        'base_link_frame': 'base_footprint',
+        'world_frame': 'odom',
+        'odom0': t['wheel_odom_topic'],
+        # vx, vy from the wheels. NOT vyaw: skid-steer wheels over-report
+        # yaw rate ~3.6x (measured 2026-08-30) and, fused next to the gyro,
+        # they won -- 2026-10-17 the EKF ended a 2-cycle mission 76 deg off
+        # heading and 2.1 m off position, which smeared the whole map.
+        # Heading comes from the gyro alone.
+        'odom0_config': [False, False, False,
+                         False, False, False,
+                         True, True, False,
+                         False, False, False,
+                         False, False, False],
+        'odom0_differential': False,
+        'imu0': t['imu_topic'],
+        # Yaw rate ONLY. NO absolute orientation: that would be a heading
+        # reference the rules do not let us have, and this IMU has no
+        # magnetometer anyway.
+        #
+        # ax is deliberately NOT fused (was True until 2026-08-30, and it
+        # was the reason this filter drifted worse than its own raw input).
+        # two_d_mode forces roll and pitch to zero, so
+        # imu0_remove_gravitational_acceleration subtracts a straight-down
+        # (0,0,g) and leaves the whole horizontal component of gravity
+        # behind whenever the rover is actually tilted. Measured on a
+        # 3.09 deg slope: stationary ax reads -0.522 m/s^2 against a
+        # predicted g*sin(3.09deg) = 0.529. The EKF double-integrated that
+        # into ~950 m of drift per minute of tilt. On sand the rover is
+        # tilted essentially all the time, so never turn this back on
+        # while two_d_mode is set.
+        'imu0_config': [False, False, False,
+                        False, False, False,
+                        False, False, False,
+                        False, False, True,
+                        False, False, False],
+        'imu0_differential': False,
+        'imu0_remove_gravitational_acceleration': True,
+    }
+    ekf = Node(package='robot_localization', executable='ekf_node', name='ekf_odom',
+               output='screen', parameters=[ekf_params])
 
     # ---- RGB-D visual odometry, the alternative ----------------------------
     rgbd_odometry = Node(
@@ -390,7 +386,26 @@ def launch_setup(context):
                      **ICP_ODOM_PARAMS}],
         remappings=[('scan', t['scan_topic']), ('odom', '/odom_icp')],
     )
-    nodes.append({'wheel': ekf, 'visual': rgbd_odometry, 'icp': icp_odometry}[odom_source])
+    # ---- mixed: the EKF also fuses visual odometry's forward speed ----------
+    # Heading stays with the gyro. The EKF alone owns odom->base_footprint, and
+    # when the camera loses tracking it publishes nothing: wheels carry on.
+    ekf_mixed = Node(
+        package='robot_localization', executable='ekf_node', name='ekf_odom', output='screen',
+        parameters=[{**ekf_params,
+            'odom1': '/odom_visual',
+            'odom1_config': [i == 6 for i in range(15)],      # vx only
+            'odom1_differential': False,
+            'odom1_twist_rejection_threshold': 2.0,           # drop visual jumps
+        }],
+    )
+    rgbd_mixed = Node(
+        package='rtabmap_odom', executable='rgbd_odometry', name='rgbd_odometry', output='screen',
+        parameters=[{**common, **VIS_ODOM_PARAMS, 'publish_tf': False,
+                     'publish_null_when_lost': False}],
+        remappings=remaps[:4] + [('odom', '/odom_visual')],
+    )
+    nodes.extend({'wheel': [ekf], 'mixed': [ekf_mixed, rgbd_mixed],
+                  'visual': [rgbd_odometry], 'icp': [icp_odometry]}[odom_source])
 
     # ---- SLAM --------------------------------------------------------------
     rtabmap = Node(
