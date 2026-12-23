@@ -64,7 +64,7 @@ def launch_setup(context):
          ('variant', 'seed', 'run_dir', 'gui', 'mission', 'mission_delay', 'evaluate', 'cycles',
           'scoops', 'time_limit', 'rtabmap_profile', 'tag_family', 'berm', 'arena', 'record',
           'drive_only', 'nose', 'yolo_layer', 'boulder_fill', 'tag_top', 'arm', 'arm_gui', 'curls',
-          'tag_layout', 'lidar', 'wall_mask')}
+          'tag_layout', 'lidar', 'wall_mask', 'odom_source', 'rear_camera')}
     lidar = lidar_mode(a['lidar'])
     wall_mask = a['wall_mask'].lower() == 'true'
     depth = '/masked/depth' if wall_mask else '/rgbd/depth_image'
@@ -97,10 +97,12 @@ def launch_setup(context):
                               'x': f'{s["world_x"]:.4f}', 'y': f'{s["world_y"]:.4f}',
                               'yaw': f'{s["yaw"]:.4f}', 'gui': a['gui'], 'route_markers': 'false',
                               'gate_stroke': '0.14', 'gate_jambs': 'false',
-                              'arm': 'false' if drive_only else ('servo' if servo else 'true')}.items()),
+                              'arm': 'false' if drive_only else ('servo' if servo else 'true'),
+                              'rear_camera': a['rear_camera']}.items()),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(HERE, 'rtabmap.launch.py')),
             launch_arguments={'viz': 'false', 'profile': a['rtabmap_profile'], 'lidar': 'true' if lidar == 'full' else 'false',
+                              'odom_source': a['odom_source'],
                               'depth_topic': depth,
                               'database_path': os.path.join(run_dir, 'rtabmap.db')}.items()),
         IncludeLaunchDescription(
@@ -110,7 +112,11 @@ def launch_setup(context):
                               'depth_topic': depth}.items()),
         ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'marker_localizer.py'),
                             '--ros-args', '-p', 'use_sim_time:=true',
-                            '-p', f'tag_family:={a["tag_family"]}'], output='screen'),
+                            '-p', f'tag_family:={a["tag_family"]}',
+                            # the rear webcam: tags behind the rover on the outbound legs
+                            '-p', 'extra_cameras:=' + ('/rear_cam/image|/rear_cam/camera_info'
+                                                       if a['rear_camera'].lower() == 'true' else '')],
+                     output='screen'),
         ExecuteProcess(cmd=[py, os.path.join(SCRIPTS, 'crater_detector.py'),
                             '--ros-args', '-p', 'use_sim_time:=true'], output='screen'),
         # stuck / tilt / localisation-jump watch; the mission reacts to /safety/status
@@ -207,7 +213,11 @@ def generate_launch_description():
         arg('scoops', default_value='2'),
         arg('time_limit', default_value='600'),
         arg('rtabmap_profile', default_value='pc'),
+        arg('odom_source', default_value='wheel',
+            description="wheel (EKF wheels + gyro) or mixed (+ visual odometry's speed); see rtabmap.launch.py"),
         arg('tag_family', default_value='aruco', description='aruco (DICT_4X4_50) or apriltag (tag36h11)'),
+        arg('rear_camera', default_value='true',
+            description='the rear webcam: the marker localizer also reads /rear_cam/image'),
         arg('tag_top', default_value='0.45', description='m, tag plate top above grade (<= 0.60)'),
         arg('tag_layout', default_value='wall',
             description='wall (west + north wall), west (tag 0 only), west2 (two on the west wall), '

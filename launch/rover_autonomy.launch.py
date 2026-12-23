@@ -82,7 +82,9 @@ PASS = ('lidar_port', 'lidar_baud', 'mcu_port', 'swap_sides', 'invert_left', 'in
         'pwm_limit', 'max_wheel_speed', 'track_scale', 'lidar_yaw_deg', 'lidar_tilt_deg', 'camera_height',
         'camera_pitch_deg', 'lidar_height', 'odom_source', 'profile', 'database_path',
         'lidar_range_max', 'rviz', 'yolo', 'yolo_weights', 'yolo_rate', 'power_log', 'arm',
-        'encoders', 'ignore_encoders', 'ticks_per_rev', 'body', 'lidar', 'wall_mask', 'wall_margin')
+        'encoders', 'ignore_encoders', 'enc_auto_drop', 'ticks_per_rev', 'body', 'lidar', 'wall_mask', 'wall_margin',
+        'rear_camera', 'rear_camera_info_url', 'rear_camera_x', 'rear_camera_y', 'rear_camera_height',
+        'rear_camera_pitch_deg')
 
 
 def lidar_mode(v):
@@ -135,7 +137,11 @@ def launch_setup(context):
                             '-p', f'image_topic:={CAM}/color/image_raw',
                             '-p', f'camera_info_topic:={CAM}/color/camera_info',
                             '-p', 'imu_topic:=/imu/data',
-                            '-p', f'tag_family:={a["tag_family"]}'],
+                            '-p', f'tag_family:={a["tag_family"]}',
+                            # the rear webcam, if fitted: the tags behind the rover
+                            '-p', 'extra_cameras:=' + ('/rear_cam/image_raw|/rear_cam/camera_info'
+                                                       if a['rear_camera'] else ''),
+                            '-p', f'uncalibrated_hfov_deg:={a["rear_camera_hfov_deg"]}'],
                        name='marker_localizer', output='screen'),
         ExecuteProcess(cmd=[py, os.path.join(scripts, 'crater_detector.py')],
                        name='crater_detector', output='screen'),
@@ -213,6 +219,8 @@ def generate_launch_description():
         arg('encoders', default_value='true',
             description="use the v2 drive board's ENC lines for /odom (dead reckoning without them)"),
         arg('ignore_encoders', default_value='FL', description='FL encoder not read (2026-12-22); empty = all four'),
+        arg('enc_auto_drop', default_value='true',
+            description='drop a wheel encoder that keeps counting well under its same-side partner'),
         arg('ticks_per_rev', default_value='1440', description='encoder counts per wheel turn (x4)'),
         arg('lidar_tilt_deg', default_value='0', description='the real lidar is level'),
         arg('lidar_yaw_deg', default_value='0',
@@ -220,6 +228,16 @@ def generate_launch_description():
         arg('camera_height', default_value='', description='m above ground; MEASURE (empty = sim 0.60)'),
         arg('camera_pitch_deg', default_value='', description='deg down; MEASURE (empty = sim 15)'),
         arg('lidar_height', default_value='', description='m above ground; MEASURE (empty = sim 0.70)'),
+        arg('rear_camera', default_value='',
+            description='rear USB webcam, /dev/v4l/by-id/...-video-index0 (ls /dev/v4l/by-id); empty = none'),
+        arg('rear_camera_info_url', default_value='',
+            description='file:///home/<user>/rear_cam.yaml (camera_calibration, TESTING.md); empty = uncalibrated'),
+        arg('rear_camera_hfov_deg', default_value='70',
+            description='uncalibrated rear webcam only: its horizontal view, deg (spec sheet); calibrate instead'),
+        arg('rear_camera_x', default_value='', description='rear webcam lens, base x m; MEASURE (empty = -0.204, back face)'),
+        arg('rear_camera_y', default_value='', description='rear webcam lens, base y m, left + (empty = 0)'),
+        arg('rear_camera_height', default_value='', description='m above ground; MEASURE (empty = 0.45)'),
+        arg('rear_camera_pitch_deg', default_value='', description='deg down; MEASURE (empty = 5)'),
         arg('odom_source', default_value='wheel',
             description='wheel (encoders + gyro EKF), mixed (plus visual speed), visual, or icp (needs lidar:=full)'),
         arg('profile', default_value='jetson'),

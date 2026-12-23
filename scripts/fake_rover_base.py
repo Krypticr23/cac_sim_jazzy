@@ -43,6 +43,8 @@ def drive_board(args, master, running):
     last_cmd = last_rc = last_enc = t0 = time.monotonic()
     ticks_per_m = args.ticks_per_rev / (2 * math.pi * args.wheel_radius)
     enc = [0.0, 0.0, 0.0, 0.0]          # FL, FR, RL, RR
+    weak = {("fl", "fr", "rl", "rr").index(k): float(v)
+            for k, v in (w.split("=") for w in args.enc_weak.split(",") if w)}
     ch5 = 2000 if args.rc_manual else 1000
     while running[0]:
         if select.select([master], [], [], 0.005)[0]:
@@ -82,7 +84,7 @@ def drive_board(args, master, running):
         if args.enc and now - last_enc >= REPORT_S:
             dt, last_enc = now - last_enc, now
             for i, side in enumerate((0, 1, 0, 1)):
-                enc[i] += pwm[side] / 255 * args.max_speed * dt * ticks_per_m
+                enc[i] += pwm[side] / 255 * args.max_speed * dt * ticks_per_m * weak.get(i, 1.0)
             if not args.enc_stop or now - t0 < args.enc_stop:
                 ms = int((now - t0) * 1000)
                 os.write(master, ('ENC,%d,%d,%d,%d,%d\r\n' % (ms, *(round(v) for v in enc))).encode())
@@ -102,6 +104,8 @@ def main():
                     help="cac: firmware/rover_base; drive: the team's ESP32 sketch")
     ap.add_argument('--enc', action='store_true', help='drive: send ENC lines, as the v2 board')
     ap.add_argument('--enc-stop', type=float, default=0.0, help='drive --enc: stop ENC after this many s')
+    ap.add_argument('--enc-weak', default='',
+                    help="drive --enc: a bad encoder, WHEEL=FACTOR, e.g. fl=0.2 counts 20%% of its pulses")
     ap.add_argument('--rc-manual', action='store_true', help='drive: report the RC override as on')
     args = ap.parse_args()
 

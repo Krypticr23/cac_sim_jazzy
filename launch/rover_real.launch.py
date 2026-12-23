@@ -36,6 +36,13 @@ Starts
                          -> /yolo/obstacles (local costmap) + /yolo/grid (global costmap)
   nav:=true              launch/nav.launch.py: Nav2 + STVL local costmap on the RealSense
                          (needs mapping:=rtabmap); goals with scripts/nav_goal.py --real
+  rear_camera:=/dev/...  v4l2_camera on that USB webcam: /rear_cam/image_raw + camera_info,
+                         frame rear_camera_optical_frame (cac_bot); the marker localizer reads it
+                         for the start-zone tags behind the rover. Use the stable name
+                         /dev/v4l/by-id/usb-...-video-index0 (ls /dev/v4l/by-id), not /dev/videoN:
+                         the RealSense takes several /dev/video* and the numbers move.
+                         rear_camera_info_url: file:///home/<user>/rear_cam.yaml from
+                         camera_calibration (TESTING.md); empty = uncalibrated.
   rviz:=true             rviz2, config/rover_real.rviz (leave it off on the Jetson itself;
                          run it on a laptop on the same ROS_DOMAIN_ID)
 
@@ -154,7 +161,8 @@ def launch_setup(context):
                                      mappings={'lidar_tilt_deg': tilt,
                                                'lidar_yaw_deg': a['lidar_yaw_deg'],
                                                # cac_bot only; empty = the sim's mast
-                                               **({k: a[k] for k in MOUNT_ARGS} if model == 'cac_bot' else {})
+                                               **({k: a[k] for k in MOUNT_ARGS} if model == 'cac_bot' else {}),
+                                               'rear_camera': 'true' if a['rear_camera'] else 'false',
                                                }).toxml()
     out = [Node(package='rplidar_ros', executable='rplidar_composition', name='rplidar', output='screen',
              parameters=[{'serial_port': a['lidar_port'],
@@ -171,6 +179,7 @@ def launch_setup(context):
         Node(package='cac_sim', executable='rover_bridge.py', name='rover_bridge', output='screen',
              parameters=[{'port': a['mcu_port'],
                           'encoders': on('encoders'),
+                          'enc_auto_drop': on('enc_auto_drop'),
                           'ticks_per_rev': float(a['ticks_per_rev']),
                           'ignore_encoders': a['ignore_encoders'],
                           'protocol': a['mcu_protocol'],
@@ -204,6 +213,17 @@ def launch_setup(context):
                 'enable_infra1': 'false',
                 'enable_infra2': 'false',
             }))
+
+    if a['rear_camera']:
+        # the rear USB webcam: tags only (marker_localizer extra_cameras), no depth, not mapped.
+        # 640x480 at 10 frames/s: the RealSense may share a USB 2 link with it.
+        out.append(Node(package='v4l2_camera', executable='v4l2_camera_node', name='rear_camera',
+                        namespace='rear_cam', output='screen',
+                        parameters=[{'video_device': a['rear_camera'],
+                                     'image_size': [640, 480],
+                                     'time_per_frame': [1, 10],
+                                     'camera_frame_id': 'rear_camera_optical_frame',
+                                     'camera_info_url': a['rear_camera_info_url']}]))
 
     if realsense:
         # the D435i IMU has no orientation; RTAB-Map ignores IMU messages without one
@@ -292,7 +312,8 @@ def launch_setup(context):
 # Wheel radius and track (wheel centre to centre), m, per urdf/<model>.urdf.xacro;
 # rover_bridge.py turns /cmd_vel into wheel speeds and ticks into odometry with them.
 # measured sensor mounts, urdf/cac_bot.urdf.xacro (empty = the sim's mast)
-MOUNT_ARGS = ('camera_height', 'camera_pitch_deg', 'lidar_height', 'arm')
+MOUNT_ARGS = ('camera_height', 'camera_pitch_deg', 'lidar_height', 'arm',
+              'rear_camera_x', 'rear_camera_y', 'rear_camera_height', 'rear_camera_pitch_deg')
 
 DRIVE = {
     'rover': (0.16, 0.74),
@@ -341,6 +362,9 @@ def generate_launch_description():
                         "board's ENC lines while they arrive and dead-reckons without them"),
         arg('ignore_encoders', default_value='FL',
             description="broken encoders left out of their side's mean, e.g. FL; empty = use all four"),
+        arg('enc_auto_drop', default_value='true',
+            description='drop a wheel encoder that keeps counting well under its same-side partner '
+                        '(logged as "ENC .. DROPPED", shown in /rover/status)'),
         arg('ticks_per_rev', default_value='1440',
             description='encoder counts per WHEEL turn as the board sends them (v2: x4 quadrature, '
                         'so 4 x encoder lines x gearbox ratio); measure: calibrate.py drive'),
@@ -352,6 +376,14 @@ def generate_launch_description():
         arg('camera_height', default_value='', description='cac_bot: camera above ground, m (empty: sim 0.60)'),
         arg('camera_pitch_deg', default_value='', description='cac_bot: camera pitch, deg down (empty: sim 15)'),
         arg('lidar_height', default_value='', description='cac_bot: lidar above ground, m (empty: sim 0.70)'),
+        arg('rear_camera', default_value='',
+            description='rear USB webcam device (/dev/v4l/by-id/...-video-index0); empty = none'),
+        arg('rear_camera_info_url', default_value='',
+            description='file:///.../rear_cam.yaml from camera_calibration; empty = uncalibrated'),
+        arg('rear_camera_x', default_value='', description='cac_bot: rear webcam lens, base x m (empty: -0.204, back face)'),
+        arg('rear_camera_y', default_value='', description='cac_bot: rear webcam lens, base y m, left + (empty: 0)'),
+        arg('rear_camera_height', default_value='', description='cac_bot: rear webcam above ground, m (empty: 0.45)'),
+        arg('rear_camera_pitch_deg', default_value='', description='cac_bot: rear webcam pitch, deg down (empty: 5)'),
         arg('arm', default_value='false',
             description='cac_bot: false = chassis and sensors only; servo = the 4-servo arm '
                         '(BOT_URDF, bot_arm drives it: its joints come from servo_driver on '

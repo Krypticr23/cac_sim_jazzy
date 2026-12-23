@@ -24,6 +24,14 @@ Per camera frame:
 Frames taken while turning faster than max_turn_rate are skipped (motion blur
 and TF timing turn a turn into a yaw error).
 
+More cameras: extra_cameras:='/rear_cam/image|/rear_cam/camera_info' (comma-separated
+image|camera_info pairs). Each is solved on its own, with its own intrinsics and
+mount (TF), and its fixes go into the same filter. The rear webcam sees the
+start-zone tags while the RealSense looks away from them, on every outbound leg.
+An uncalibrated webcam publishes a camera_info with K = 0: uncalibrated_hfov_deg
+(> 0) then stands in for it (a pinhole of that width, no distortion; ranges off
+by the HFOV's error, so calibrate it).
+
 Filtering: the first fix is the median of min_initial candidates (multi-tag ones
 if there are enough). After it, a candidate is blended in (gain_multi for 2+
 tags, gain_single for one tag, the latter only within single_max_range) if it is
@@ -158,6 +166,8 @@ class MarkerLocalizer(Node):
         # fixes a second (min_initial 5 for the first, then a slow blend). 0 = all.
         p('max_rate', 5.0)
         p('tag_family', G.TAG_FAMILY)     # aruco (DICT_4X4_50) or apriltag (tag36h11)
+        p('extra_cameras', '')            # 'image|camera_info,...' (e.g. the rear webcam)
+        p('uncalibrated_hfov_deg', 0.0)   # K for a camera_info with K = 0; 0 = wait for a real one
         g = lambda n: self.get_parameter(n).value     # noqa: E731
         self.arena, self.map, self.base = g('arena_frame'), g('map_frame'), g('base_frame')
 
@@ -177,9 +187,6 @@ class MarkerLocalizer(Node):
             self.detect = lambda img: cv2.aruco.detectMarkers(img, d, parameters=prm)
 
         self.bridge = CvBridge()
-        self.K = self.D = None
-        self.cam_frame = None
-        self.T_base_cam = None
         self.R_base_imu = None
         self.turn_rate = 0.0
         self.imu_up = None
@@ -191,7 +198,6 @@ class MarkerLocalizer(Node):
         self.out_run = []
         self.last_fix_t = None
         self.last = {}
-        self.last_frame_t = 0.0
 
         self.tf_buf = Buffer(cache_time=Duration(seconds=30))
         self.tf_listener = TransformListener(self.tf_buf, None, spin_thread=True)
@@ -204,20 +210,45 @@ class MarkerLocalizer(Node):
         self.tag_pub = self.create_publisher(
             MarkerArray, '/localization/tag_markers',
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        self.create_subscription(CameraInfo, g('camera_info_topic'), self.on_info, 10)
-        self.create_subscription(Image, g('image_topic'), self.on_image, qos_profile_sensor_data)
+        pairs = [(g('image_topic'), g('camera_info_topic'))]
+        for item in g('extra_cameras').split(','):
+            if item.strip():
+                img, _, info = item.strip().partition('|')
+                if not info:
+                    raise ValueError(f'extra_cameras: {item!r} is not image|camera_info')
+                pairs.append((img.strip(), info.strip()))
+        self.cams = []
+        for img, info in pairs:
+            cam = {'name': img, 'K': None, 'D': None, 'frame': None, 'T_base_cam': None,
+                   'last_frame_t': 0.0, 'fixes': 0, 'detections': 0}
+            self.cams.append(cam)
+            self.create_subscription(CameraInfo, info, lambda m, c=cam: self.on_info(m, c), 10)
+            self.create_subscription(Image, img, lambda m, c=cam: self.on_image(m, c),
+                                     qos_profile_sensor_data)
         self.create_subscription(Imu, g('imu_topic'), self.on_imu, qos_profile_sensor_data)
         self.create_timer(0.05, self.publish_tf)
         self.create_timer(1.0, self.publish_status)
-        self.get_logger().info(f'{len(self.tags)} start-zone tags, black side {black:.4f} m; '
+        self.get_logger().info(f'{len(self.tags)} start-zone tags, black side {black:.4f} m, '
+                               f'cameras {[c["name"] for c in self.cams]}; '
                                f'waiting for a fix to publish {self.arena} -> {self.map}')
 
     # ------------------------------------------------------------------ io
-    def on_info(self, m):
-        if self.K is None and m.k[0] > 0:
-            self.K = np.array(m.k, dtype=float).reshape(3, 3)
-            self.D = np.array(m.d, dtype=float) if len(m.d) else np.zeros(5)
-            self.cam_frame = m.header.frame_id
+    def on_info(self, m, cam):
+        if cam['K'] is not None:
+            return
+        if m.k[0] > 0:
+            cam['K'] = np.array(m.k, dtype=float).reshape(3, 3)
+            cam['D'] = np.array(m.d, dtype=float) if len(m.d) else np.zeros(5)
+        else:
+            hfov = self.get_parameter('uncalibrated_hfov_deg').value
+            if hfov <= 0 or not m.width:
+                return
+            f = m.width / 2 / math.tan(math.radians(hfov) / 2)
+            cam['K'] = np.array([[f, 0, m.width / 2], [0, f, m.height / 2], [0, 0, 1]], dtype=float)
+            cam['D'] = np.zeros(5)
+            self.get_logger().warn(f'{cam["name"]}: camera_info has no calibration; using a '
+                                   f'{hfov:.0f} deg pinhole (f {f:.0f} px). Calibrate it.')
+        cam['frame'] = m.header.frame_id
 
     def on_imu(self, m):
         """Yaw rate about the BASE's z axis. The sim's imu_link is level with the
@@ -252,26 +283,28 @@ class MarkerLocalizer(Node):
         return self.tf_buf.lookup_transform(target, source, stamp, timeout=Duration(seconds=0.05))
 
     # ------------------------------------------------------------------ fix
-    def on_image(self, msg):
-        if self.K is None or self.turn_rate > self.get_parameter('max_turn_rate').value:
+    def on_image(self, msg, cam):
+        if cam['K'] is None or self.turn_rate > self.get_parameter('max_turn_rate').value:
             return
         rate = self.get_parameter('max_rate').value
         t = time.monotonic()
-        if rate > 0 and t - self.last_frame_t < 1.0 / rate:
+        if rate > 0 and t - cam['last_frame_t'] < 1.0 / rate:
             return
-        self.last_frame_t = t
+        cam['last_frame_t'] = t
         img = self.bridge.imgmsg_to_cv2(msg, 'mono8')
         corners, ids, _ = self.detect(img)
         if ids is None:
             return
-        cam = msg.header.frame_id or self.cam_frame
+        frame = msg.header.frame_id or cam['frame']
         stamp = Time.from_msg(msg.header.stamp)
         try:
-            if self.T_base_cam is None:
-                self.T_base_cam = mat_of_tf(self.lookup(self.base, cam, Time()).transform)
+            if cam['T_base_cam'] is None:
+                cam['T_base_cam'] = mat_of_tf(self.lookup(self.base, frame, Time()).transform)
             tf_mb = self.lookup(self.map, self.base, stamp).transform
         except TransformException:
             return
+        cam['detections'] += 1
+        self.K, self.D, self.T_base_cam = cam['K'], cam['D'], cam['T_base_cam']
         self.mark_tags(corners, ids, mat_of_tf(tf_mb), msg.header.stamp)
         obj, imgp, used = [], [], []
         for c, i in zip(corners, ids.flatten()):
@@ -327,7 +360,10 @@ class MarkerLocalizer(Node):
                            math.atan2(T_arena_base[1, 0], T_arena_base[0, 0]))
         base_map = pose2(tf_mb.translation.x, tf_mb.translation.y, yaw_of_q(tf_mb.rotation))
         cand = compose2(base_arena, inverse2(base_map))     # arena -> map
+        before = self.fixes
         self.accept(cand, len(used), rng, base_arena, msg.header.stamp)
+        cam['fixes'] += self.fixes - before
+        self.last['camera'] = cam['name']
 
     def mark_tags(self, corners, ids, T_map_base, stamp):
         """Each tag in this frame, solved on its own (IPPE square) and put on the map
@@ -474,7 +510,10 @@ class MarkerLocalizer(Node):
              'pending_candidates': len(self.cands),
              'last_fix_age': None if self.last_fix_t is None else round(self.now_s() - self.last_fix_t, 1),
              'anchor': None if self.anchor is None else [round(float(v), 4) for v in self.anchor],
-             'last': self.last}
+             'last': self.last,
+             # per camera: frames with a tag in them, fixes taken into the filter
+             'cameras': {c['name']: {'tag_frames': c['detections'], 'fixes': c['fixes'],
+                                     'calibrated': c['K'] is not None} for c in self.cams}}
         self.status_pub.publish(String(data=json.dumps(s)))
 
 

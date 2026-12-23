@@ -82,7 +82,8 @@ def generate_launch_description():
                  ' gate_open_top:=', LaunchConfiguration('gate_open_top'),
                  ' arm:=', LaunchConfiguration('arm'),
                  ' arm_mass_scale:=', LaunchConfiguration('arm_mass_scale'),
-                 ' servo_torque_kgcm:=', LaunchConfiguration('servo_torque_kgcm')]),
+                 ' servo_torque_kgcm:=', LaunchConfiguration('servo_torque_kgcm'),
+                 ' rear_camera:=', LaunchConfiguration('rear_camera')]),
         value_type=str)
 
     # gui:=false has to select a different command line, not just a different
@@ -165,6 +166,8 @@ def generate_launch_description():
             '/joint_states@sensor_msgs/msg/JointState[gz.msgs.Model',
             '/imu@sensor_msgs/msg/Imu[gz.msgs.IMU',
             '/rgbd/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo',
+            # cac_bot's rear webcam (rear_camera:=true); nothing is bridged if it is off
+            '/rear_cam/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo',
             # 2D LiDAR (RPLidar class, tilted), frame lidar_link: the bare
             # gpu_lidar <topic> is the LaserScan, renamed /scan below.
             '/lidar@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan',
@@ -216,7 +219,7 @@ def generate_launch_description():
         package='ros_gz_image',
         executable='image_bridge',
         output='screen',
-        arguments=['/rgbd/image', '/rgbd/depth_image'],
+        arguments=['/rgbd/image', '/rgbd/depth_image', '/rear_cam/image'],
         parameters=[{'use_sim_time': True}],
     )
 
@@ -269,6 +272,8 @@ def generate_launch_description():
                               description='arm:=servo: link mass = CAD x this'),
         DeclareLaunchArgument('servo_torque_kgcm', default_value='60',
                               description='arm:=servo: servo torque limit'),
+        DeclareLaunchArgument('rear_camera', default_value='true',
+                              description='cac_bot: the rear webcam (/rear_cam/image), for the tags behind'),
         resource_path,
         gazebo_gui,
         gazebo_headless,

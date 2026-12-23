@@ -55,7 +55,8 @@ sudo apt-get install -y \
   ros-$DISTRO-rplidar-ros ros-$DISTRO-realsense2-camera ros-$DISTRO-xacro \
   ros-$DISTRO-robot-state-publisher ros-$DISTRO-teleop-twist-keyboard \
   ros-$DISTRO-nav2-map-server ros-$DISTRO-cv-bridge python3-serial python3-colcon-common-extensions \
-  ros-$DISTRO-navigation2 ros-$DISTRO-spatio-temporal-voxel-layer python3-numpy python3-pil python3-yaml
+  ros-$DISTRO-navigation2 ros-$DISTRO-spatio-temporal-voxel-layer python3-numpy python3-pil python3-yaml \
+  ros-$DISTRO-v4l2-camera ros-$DISTRO-camera-calibration
 # OpenCV: keep JetPack's own if it has cv2.aruco (JetPack 6 ships 4.8; marker_localizer.py
 # handles the old and new aruco API). Otherwise Ubuntu's python3-opencv (24.04: 4.6, has aruco).
 if python3 -c "import cv2, sys; sys.exit(0 if hasattr(cv2, 'aruco') else 1)" 2>/dev/null; then

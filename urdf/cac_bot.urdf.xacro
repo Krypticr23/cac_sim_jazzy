@@ -38,8 +38,10 @@
   lidar top (2026-12-19: mast lowered from 0.94 for the 2027 rulebook's
   0.75 m stowed height). Inside on every side, unlike the stand-in (0.86 m wide).
 
-  Sensor-budget rules (one camera, no magnetometer, no GPS, no ultrasonic,
-  no bump sensors) are the same as for rover.urdf.xacro; see its header.
+  Sensor rules: no magnetometer, no GPS, no ultrasonic, no bump sensors (see
+  rover.urdf.xacro's header). Its "one camera" budget is the 2026 rulebook's; the
+  2027 one scores only the ARENA cameras, on-board cameras are free, so this
+  model also carries a rear webcam (rear_camera, below).
 -->
 <robot name="cac_rover" xmlns:xacro="http://www.ros.org/wiki/xacro">
 
@@ -794,6 +796,91 @@
     <child link="camera_optical_frame"/>
     <origin xyz="0 0 0" rpy="-1.5708 0 -1.5708"/>
   </joint>
+
+  <!-- ================= rear webcam (2026-12-22, user) =================
+       A plain USB webcam looking BACKWARDS, for the start-zone tags: the RealSense
+       faces away from them on every outbound leg. Only the marker localizer reads
+       it (no depth, not in the map). The 2027 rulebook scores ARENA cameras only:
+       "any no. of cameras can be used on the bot without penalty".
+       Default: centred on the back face of the 0.40 m frame (base x box_front - 0.40),
+       0.45 m above the ground, 5 deg down. MEASURE and pass rear_camera_x/_y/_height/
+       _pitch_deg (x, y in base_link: x forward, y left; x negative = behind).
+       rear_camera:=false leaves it off. -->
+  <xacro:arg name="rear_camera" default="true"/>
+  <xacro:arg name="rear_camera_x" default=""/>
+  <xacro:arg name="rear_camera_y" default=""/>
+  <xacro:arg name="rear_camera_height" default=""/>
+  <xacro:arg name="rear_camera_pitch_deg" default=""/>
+  <xacro:property name="rear_cam_on" value="${'$(arg rear_camera)'.lower() in ('true', '1')}"/>
+  <xacro:if value="${rear_cam_on}">
+    <xacro:property name="rc_x_arg" value="$(arg rear_camera_x)"/>
+    <xacro:property name="rc_y_arg" value="$(arg rear_camera_y)"/>
+    <xacro:property name="rc_h_arg" value="$(arg rear_camera_height)"/>
+    <xacro:property name="rc_p_arg" value="$(arg rear_camera_pitch_deg)"/>
+    <link name="rear_camera_link">
+      <inertial>
+        <mass value="0.08"/>
+        <inertia ixx="1e-5" ixy="0" ixz="0" iyy="1e-5" iyz="0" izz="1e-5"/>
+      </inertial>
+      <visual>
+        <!-- body in FRONT of the lens in base terms (the lens looks back along -x) -->
+        <origin xyz="-0.015 0 0"/>
+        <geometry><box size="0.03 0.08 0.03"/></geometry>
+        <material name="wheel_black"/>
+      </visual>
+    </link>
+    <joint name="rear_camera_joint" type="fixed">
+      <parent link="base_link"/>
+      <child link="rear_camera_link"/>
+      <!-- yaw pi: the link's +x (the view direction) points backwards; pitch is down-positive
+           about the turned link's own y, so it tilts the view down -->
+      <origin xyz="${box_front - 0.40 if rc_x_arg == '' else float(rc_x_arg)} ${0.0 if rc_y_arg == '' else float(rc_y_arg)} ${(0.45 if rc_h_arg == '' else float(rc_h_arg)) - base_h}"
+              rpy="0 ${radians(5) if rc_p_arg == '' else radians(float(rc_p_arg))} ${pi}"/>
+    </joint>
+    <link name="rear_camera_optical_frame"/>
+    <joint name="rear_camera_optical_joint" type="fixed">
+      <parent link="rear_camera_link"/>
+      <child link="rear_camera_optical_frame"/>
+      <origin xyz="0 0 0" rpy="-1.5708 0 -1.5708"/>
+    </joint>
+    <!-- a generic 640x480 webcam, 70 deg across (fx = 320 / tan 35 deg), 10 Hz -->
+    <gazebo reference="rear_camera_link">
+      <sensor name="rear_camera" type="camera">
+        <update_rate>10</update_rate>
+        <always_on>true</always_on>
+        <visualize>false</visualize>
+        <topic>rear_cam/image</topic>
+        <gz_frame_id>rear_camera_optical_frame</gz_frame_id>
+        <camera>
+          <camera_info_topic>rear_cam/camera_info</camera_info_topic>
+          <horizontal_fov>1.2217</horizontal_fov>
+          <image>
+            <width>640</width>
+            <height>480</height>
+            <format>R8G8B8</format>
+          </image>
+          <lens>
+            <intrinsics>
+              <fx>457.01</fx>
+              <fy>457.01</fy>
+              <cx>320.0</cx>
+              <cy>240.0</cy>
+              <s>0.0</s>
+            </intrinsics>
+          </lens>
+          <clip>
+            <near>0.05</near>
+            <far>15.0</far>
+          </clip>
+          <noise>
+            <type>gaussian</type>
+            <mean>0.0</mean>
+            <stddev>0.007</stddev>
+          </noise>
+        </camera>
+      </sensor>
+    </gazebo>
+  </xacro:if>
 
   <xacro:property name="lidar_tilt" value="${radians(float($(arg lidar_tilt_deg)))}"/>
   <xacro:property name="lidar_yaw" value="${radians(float($(arg lidar_yaw_deg)))}"/>

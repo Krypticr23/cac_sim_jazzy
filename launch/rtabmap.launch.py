@@ -5,6 +5,7 @@ RTAB-Map for the CAC arena.
     ros2 launch cac_sim rtabmap.launch.py                      # LiDAR + RealSense, wheel+IMU odometry
     ros2 launch cac_sim rtabmap.launch.py odom_source:=icp     # LiDAR ICP odometry
     ros2 launch cac_sim rtabmap.launch.py odom_source:=visual  # RGB-D visual odometry
+    ros2 launch cac_sim rtabmap.launch.py odom_source:=mixed   # EKF: speed from wheels AND visual odometry
     ros2 launch cac_sim rtabmap.launch.py lidar:=false         # camera-only, the old setup
 
 SENSORS
@@ -66,7 +67,7 @@ anchoring absolute pose whenever they are in view.
 import os
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -242,6 +243,37 @@ JETSON_PARAMS = {
 }
 
 
+def MIXED_EKF():
+    """odom_source:=mixed: the EKF also takes forward speed from rgbd_odometry.
+
+    Heading stays the gyro's alone. Speed comes from both, each weighted by the
+    variance it reports: the wheels a fixed 0.02 (rover_bridge / the sim's
+    plugin), visual odometry its own, small while it tracks and 9999 when it is
+    lost, so it leads on textured ground (and catches the wheels slipping in
+    sand) and the wheels carry on wherever it loses the ground. Both pass through
+    scripts/speed_check.py first, which puts a floor under each variance (the sim
+    plugin reports 0, rgbd_odometry ~3e-6: either would shut the other out) and
+    drops lost camera frames and the camera's speed while the rover is stopped or
+    spinning on the spot; see there.
+    """
+    return {
+        'odom0': '/speed_check/wheel',
+        'odom1': '/speed_check/visual',
+        'odom1_config': [False, False, False,
+                         False, False, False,
+                         True, False, False,      # vx only: vy is pinned by the wheels, yaw by the gyro
+                         False, False, False,
+                         False, False, False],
+        'odom1_differential': False,
+        'odom1_queue_size': 5,
+        # the camera's speed arrives ~0.1 s after the wheels': without this the EKF
+        # takes it as news about now, and the fused distance overshot both inputs
+        # (sim, 3.69 m against 3.61 wheels / 3.48 camera / 3.40 true)
+        'smooth_lagged_data': True,
+        'history_length': 1.0,
+    }
+
+
 def launch_setup(context):
     odom_source = LaunchConfiguration('odom_source').perform(context)
     if odom_source not in ('wheel', 'mixed', 'visual', 'icp'):
@@ -391,20 +423,21 @@ def launch_setup(context):
     # when the camera loses tracking it publishes nothing: wheels carry on.
     ekf_mixed = Node(
         package='robot_localization', executable='ekf_node', name='ekf_odom', output='screen',
-        parameters=[{**ekf_params,
-            'odom1': '/odom_visual',
-            'odom1_config': [i == 6 for i in range(15)],      # vx only
-            'odom1_differential': False,
+        parameters=[{**ekf_params, **MIXED_EKF(),
             'odom1_twist_rejection_threshold': 2.0,           # drop visual jumps
         }],
     )
     rgbd_mixed = Node(
         package='rtabmap_odom', executable='rgbd_odometry', name='rgbd_odometry', output='screen',
         parameters=[{**common, **VIS_ODOM_PARAMS, 'publish_tf': False,
-                     'publish_null_when_lost': False}],
+                     'odom_frame_id': 'odom_visual', 'publish_null_when_lost': False}],
         remappings=remaps[:4] + [('odom', '/odom_visual')],
     )
-    nodes.extend({'wheel': [ekf], 'mixed': [ekf_mixed, rgbd_mixed],
+    speed_check = ExecuteProcess(
+        cmd=['python3', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts', 'speed_check.py'),
+             '--ros-args', '-r', '__node:=speed_check', '-p', f'use_sim_time:={sim_time}'],
+        name='speed_check', output='screen')
+    nodes.extend({'wheel': [ekf], 'mixed': [ekf_mixed, rgbd_mixed, speed_check],
                   'visual': [rgbd_odometry], 'icp': [icp_odometry]}[odom_source])
 
     # ---- SLAM --------------------------------------------------------------
@@ -446,7 +479,8 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'odom_source', default_value='wheel',
-            description="'wheel' for EKF wheel+IMU, 'visual' for RGB-D, 'icp' for LiDAR ICP"),
+            description="'wheel' for EKF wheel+IMU, 'visual' for RGB-D, 'icp' for LiDAR ICP, "
+                        "'mixed' for the EKF with forward speed from the wheels AND visual odometry"),
         DeclareLaunchArgument(
             # 1e-4, not 1e-3: at 1e-3 (3 cm a link) a FALSE loop closure 134 nodes back
             # spread its 3 m error at ~2 cm a link, under 1 sigma everywhere, so

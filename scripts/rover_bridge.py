@@ -28,7 +28,9 @@ Serial side, ASCII lines at `baud`; two protocols (parameter `protocol`):
                 `max_wheel_speed` (m/s at pwm 255) and capped at `pwm_limit`.
                 "ENC,<ts_ms>,<fl>,<fr>,<rl>,<rr>" at 50 Hz from the v2 board
                 (motor_esp32_v2): cumulative x4 counts per wheel. Left = mean of FL and
-                RL, right = mean of FR and RR, then the same swap_sides / invert_*
+                RL, right = mean of FR and RR (one wheel alone if the other's encoder
+                is bad: ignore_encoders:=FL, or found by enc_auto_drop, see EncoderPairs),
+                then the same swap_sides / invert_*
                 as the pwm, so set the sketch's ENC_INV so that a POSITIVE pwm on a
                 wheel counts UP. The v1 sketch sends no ENC: odometry is then
                 dead-reckoned from the commands, as it is whenever ENC stops for
@@ -70,6 +72,105 @@ def yaw_quat(yaw):
     return 0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2)
 
 
+WHEELS = ('fl', 'fr', 'rl', 'rr')      # the order of the ENC line
+PAIRS = ((0, 2), (1, 3))               # MCU left channel FL+RL, right channel FR+RR
+
+
+class EncoderPairs:
+    """Four wheel counters -> one count per side, with a bad encoder left out.
+
+    Each side has two wheels on one motor channel, so they should count alike.
+    A wheel is dropped (for the rest of the run) when
+      * it is named in `ignore`, or
+      * auto: over `strikes` checks in a row it moved less than `ratio` of its
+        partner, or the other way from what the side was commanded. A check is
+        made every time the faster wheel of the pair has moved `check_ticks`.
+    A single frame in which one wheel jumps more than `spike_ticks` while its
+    partner does not is replaced by the partner's count for that frame.
+    Never both wheels of a side: with no partner left to compare there is no
+    way to tell which one is lying, so the second is kept.
+    Pure Python (no ROS), so tests/test_rover_bridge.py can run it.
+    """
+
+    def __init__(self, ignore=(), auto=True, check_ticks=200, ratio=0.5, strikes=3, spike_ticks=400):
+        self.dropped = {}                      # wheel index -> reason
+        for name in ignore:
+            i = WHEELS.index(name)
+            if any(j in self.dropped for j in self.partner_pair(i)):
+                raise ValueError(f'ignore_encoders drops both wheels of one side: {sorted(ignore)}')
+            self.dropped[i] = 'ignore_encoders'
+        self.auto, self.check_ticks, self.ratio = auto, check_ticks, ratio
+        self.need, self.spike = strikes, spike_ticks
+        self.last = None                       # the previous four counts
+        self.side = [0.0, 0.0]                 # cumulative counts per side
+        self.win = [0.0] * 4                   # per-wheel counts since the side's last check
+        self.strike = [0] * 4
+        self.spikes = [0] * 4
+        self.events = []                       # messages for the node to log, drained by it
+
+    @staticmethod
+    def partner_pair(i):
+        return next(p for p in PAIRS if i in p)
+
+    def reset(self):
+        """Counts restart (board reboot, serial gap): the next frame is a new baseline."""
+        self.last = None
+
+    def update(self, counts, cmd=(0.0, 0.0)):
+        """counts = FL, FR, RL, RR; cmd = the commanded pwm per MCU channel (left, right),
+        only its sign is used. Returns cumulative (left, right) side counts."""
+        if self.last is None:
+            self.last = tuple(counts)
+            self.win = [0.0] * 4
+            return tuple(self.side)
+        d = [c - l for c, l in zip(counts, self.last)]
+        self.last = tuple(counts)
+        for s, (a, b) in enumerate(PAIRS):
+            for i, j in ((a, b), (b, a)):      # spike: one wheel jumps, its partner does not
+                if abs(d[i]) > self.spike and abs(d[j]) <= self.spike and j not in self.dropped:
+                    self.spikes[i] += 1
+                    self.events.append(f'ENC {WHEELS[i].upper()} jumped {d[i]} counts in one frame '
+                                       f'({WHEELS[j].upper()} {d[j]}): frame ignored for it')
+                    d[i] = d[j]
+            good = [i for i in (a, b) if i not in self.dropped]
+            self.side[s] += sum(d[i] for i in good) / len(good)
+            if self.auto and len(good) == 2:
+                self.check(a, b, d, cmd[s])
+        return tuple(self.side)
+
+    def check(self, a, b, d, cmd):
+        self.win[a] += d[a]
+        self.win[b] += d[b]
+        wa, wb = self.win[a], self.win[b]
+        if max(abs(wa), abs(wb)) < self.check_ticks:
+            return
+        self.win[a] = self.win[b] = 0.0
+        same_way = wa * wb > 0
+        if same_way and min(abs(wa), abs(wb)) >= self.ratio * max(abs(wa), abs(wb)):
+            self.strike[a] = self.strike[b] = 0
+            return
+        # which one is wrong: the one going against the command, else the one that counted less
+        sus = None
+        if not same_way and cmd:
+            sus = a if wa * cmd < 0 else b if wb * cmd < 0 else None
+        if sus is None:
+            sus = a if abs(wa) < abs(wb) else b
+        other = b if sus == a else a
+        self.strike[other] = 0
+        self.strike[sus] += 1
+        if self.strike[sus] >= self.need:
+            self.dropped[sus] = (f'auto: {self.need} checks in a row against {WHEELS[other].upper()} '
+                                 f'(last {wa if sus == a else wb:+.0f} vs {wb if sus == a else wa:+.0f})')
+            self.events.append(f'ENC {WHEELS[sus].upper()} DROPPED, its side now counts from '
+                               f'{WHEELS[other].upper()} alone: {self.dropped[sus]}')
+
+    def describe(self):
+        if not self.dropped:
+            return ''
+        return ', using ' + ' '.join(w.upper() for i, w in enumerate(WHEELS) if i not in self.dropped) \
+            + ' (' + '; '.join(f'{WHEELS[i].upper()} out: {r}' for i, r in sorted(self.dropped.items())) + ')'
+
+
 class RoverBridge(Node):
     def __init__(self):
         super().__init__('rover_bridge')
@@ -82,13 +183,6 @@ class RoverBridge(Node):
         self.track_scale = p('track_scale', 1.0).value        # effective skid-steer track / track
         self.ticks_rev = p('ticks_per_rev', 1440.0).value     # encoder ticks per WHEEL revolution
         self.encoders = p('encoders', True).value
-        # broken encoders to leave out of their side's mean, e.g. 'FL' or 'FL,RR'
-        names = ('FL', 'FR', 'RL', 'RR')
-        skip = {s.strip().upper() for s in p('ignore_encoders', '').value.split(',') if s.strip()}
-        if skip - set(names) or skip >= {'FL', 'RL'} or skip >= {'FR', 'RR'}:
-            raise ValueError(f'ignore_encoders={sorted(skip)}: use FL FR RL RR, keeping one per side')
-        self.enc_left = [i for i in (0, 2) if names[i] not in skip]     # into ENC's FL, FR, RL, RR
-        self.enc_right = [i for i in (1, 3) if names[i] not in skip]
         self.max_v = p('max_linear', 0.30).value              # m/s
         self.max_w = p('max_angular', 0.8).value              # rad/s
         self.max_acc = p('max_accel', 0.5).value              # m/s^2 per wheel
@@ -120,6 +214,17 @@ class RoverBridge(Node):
         self.enc_counts = None         # FL, FR, RL, RR as received
         self.enc_bad = 0               # ENC lines that did not parse
         self.enc_lost = False          # ENC went quiet after it had started (logged once)
+        # a bad wheel encoder: name it (ignore_encoders:=FL, or 'FL,RR', one per side at most) or
+        # let the bridge find it (enc_auto_drop); its side then counts from the other wheel alone
+        ignore = [w.strip().lower() for w in str(p('ignore_encoders', '').value).split(',') if w.strip()]
+        bad = [w for w in ignore if w not in WHEELS]
+        if bad:
+            raise ValueError(f'ignore_encoders: {bad} are not wheels; use FL FR RL RR (as the ENC line names them)')
+        m_tick = 2 * math.pi * self.wheel_r / self.ticks_rev
+        self.pairs = EncoderPairs(ignore, auto=p('enc_auto_drop', True).value,
+                                  check_ticks=0.25 / m_tick,                 # a check every 0.25 m
+                                  # 3x the top wheel speed over one 50 Hz frame, plus slack
+                                  spike_ticks=3 * self.max_ws * 0.02 / m_tick + 50)
 
         self.cmd = (0.0, 0.0)          # target wheel speeds, m/s
         self.out = [0.0, 0.0]          # ramped wheel speeds actually sent
@@ -240,9 +345,17 @@ class RoverBridge(Node):
                                    + ('' if self.encoders else ' NOT used (encoders:=false)'))
         self.enc_seen, self.enc_ts, self.enc_counts = now, ts, (fl, fr, rl, rr)
         if self.encoders:
-            c = (fl, fr, rl, rr)
-            left = sum(c[i] for i in self.enc_left) / len(self.enc_left)
-            right = sum(c[i] for i in self.enc_right) / len(self.enc_right)
+            if self.last_ticks is None:        # any restart above, or a serial drop
+                self.pairs.reset()
+            # the commanded direction per MCU channel (the RC's when it drives)
+            cmd = self.rc_pwm if self.manual else self.hw_map(*self.out)
+            left, right = self.pairs.update((fl, fr, rl, rr), cmd=cmd)
+            for e in self.pairs.events:
+                if 'DROPPED' in e:
+                    self.get_logger().error(e)
+                else:
+                    self.get_logger().warn(e, throttle_duration_sec=2.0)
+            self.pairs.events.clear()
             self.on_ticks(*self.hw_unmap(left, right), t=ts / 1000.0)
 
     def on_drive_line(self, line):
@@ -394,7 +507,8 @@ class RoverBridge(Node):
             else:
                 link += (f', ENC {"live" if self.enc_live() else "STALE (dead reckoning)"} '
                          f'FL {self.enc_counts[0]} FR {self.enc_counts[1]} '
-                         f'RL {self.enc_counts[2]} RR {self.enc_counts[3]}')
+                         f'RL {self.enc_counts[2]} RR {self.enc_counts[3]}'
+                         + self.pairs.describe())
         cmd = 'RC MANUAL' if self.manual else 'estop' if self.estop else ('idle' if time.monotonic() - self.last_cmd > self.cmd_timeout else 'driving')
         self.status_pub.publish(String(data=f'serial {link}, {cmd}, wheels {self.out[0]:+.2f} {self.out[1]:+.2f} m/s, '
                                             f'odom ({self.x:.2f}, {self.y:.2f}, {math.degrees(self.th):.0f} deg)'))
